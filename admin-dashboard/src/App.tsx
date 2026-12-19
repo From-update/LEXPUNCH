@@ -65,10 +65,12 @@ function DefaultLandingRedirect() {
   return <Navigate to={first ? first[1] : user.platformAdmin ? '/companies' : '/overview'} replace />;
 }
 
+const ROUTER_BASE = (import.meta.env.BASE_URL || '/lexpunch/').replace(/\/+$/, '') || undefined;
+
 export function App() {
   return (
     <AuthProvider>
-      <BrowserRouter>
+      <BrowserRouter basename={ROUTER_BASE}>
         <Routes>
           <Route path="/login" element={<LoginPage />} />
           <Route element={<ProtectedShell />}>

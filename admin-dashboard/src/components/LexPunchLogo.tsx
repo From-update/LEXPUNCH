@@ -4,7 +4,7 @@ export function LexPunchLogo({ compact = false }: { compact?: boolean }) {
   return (
     <div className="flex items-center gap-3">
       <img
-        src="/lexpunch-logo.png"
+        src={`${import.meta.env.BASE_URL}lexpunch-logo.png`}
         alt="LexPunch Logo"
         className="h-10 w-10 rounded-xl object-cover shadow-sm ring-1 ring-purple-400/30"
       />

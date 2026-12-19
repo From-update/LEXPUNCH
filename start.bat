@@ -118,7 +118,7 @@ echo.
 echo ============================================================================
 echo   LexPunch Stack Started!
 echo ----------------------------------------------------------------------------
-echo   Admin Web Dashboard : http://localhost:5173  (or via Nginx: http://localhost)
+echo   Admin Web Dashboard : http://localhost:5173/lexpunch  (or via Nginx: http://localhost/lexpunch)
 echo   Backend REST API    : http://localhost:8081/api/v1  (via Nginx: http://localhost/api/v1)
 echo   Swagger API Docs    : http://localhost:8081/swagger-ui.html
 echo   Face Service Health : http://localhost:8000/health

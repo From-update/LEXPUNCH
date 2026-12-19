@@ -43,7 +43,7 @@ export function LoginPage() {
         <div className="lex-card overflow-hidden">
           <div className="bg-gradient-to-r from-[#651A8A] via-[#AB2CB3] to-[#D946EF] px-8 py-6 text-white">
             <div className="flex items-center gap-3">
-              <img src="/lexpunch-logo.png" alt="LexPunch" className="h-12 w-12 rounded-2xl bg-white/10 object-cover p-0.5 shadow" />
+              <img src={`${import.meta.env.BASE_URL}lexpunch-logo.png`} alt="LexPunch" className="h-12 w-12 rounded-2xl bg-white/10 object-cover p-0.5 shadow" />
               <div>
                 <h1 className="font-heading text-2xl font-bold tracking-tight">LexPunch Admin</h1>
                 <p className="text-xs text-purple-100">Smart Attendance. Verified Presence.</p>

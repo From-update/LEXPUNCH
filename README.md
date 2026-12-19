@@ -72,7 +72,7 @@ docker compose up -d --build
 
 | Service | Host URL | Notes |
 | :--- | :--- | :--- |
-| **Admin Dashboard** | `http://localhost:5173` (or `http://localhost` via Nginx) | React SPA + Nginx reverse proxy for `/api/` |
+| **Admin Dashboard** | `http://localhost:5173/lexpunch` (or `http://localhost/lexpunch` via Nginx) | React SPA (`/lexpunch/*`) + Nginx reverse proxy for `/api/` |
 | **Backend REST API** | `http://localhost:8081/api/v1` | Spring Boot 3.4 API |
 | **Swagger / OpenAPI Docs** | `http://localhost:8081/swagger-ui.html` | Interactive API documentation |
 | **Face Verification Service** | `http://localhost:8000/health` | FastAPI + OpenCV Zoo models |
