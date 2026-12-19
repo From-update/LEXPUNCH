@@ -1,0 +1,13 @@
+#!/usr/bin/env sh
+set -eu
+if command -v mvn >/dev/null 2>&1; then
+  exec mvn "$@"
+fi
+MAVEN_HOME="${HOME}/.m2/wrapper/apache-maven-3.9.9"
+if [ ! -x "${MAVEN_HOME}/bin/mvn" ]; then
+  mkdir -p "${HOME}/.m2/wrapper"
+  curl -fsSL "https://archive.apache.org/dist/maven/maven-3/3.9.9/binaries/apache-maven-3.9.9-bin.zip" -o /tmp/maven.zip
+  unzip -q /tmp/maven.zip -d "${HOME}/.m2/wrapper"
+  rm -f /tmp/maven.zip
+fi
+exec "${MAVEN_HOME}/bin/mvn" "$@"

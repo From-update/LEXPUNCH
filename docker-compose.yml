@@ -1,0 +1,129 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: lexpunch-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-lexpunch}
+      POSTGRES_USER: ${POSTGRES_USER:-lexpunch_app}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_strong_db_password}
+    ports:
+      - "${POSTGRES_EXTERNAL_PORT:-5434}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-lexpunch_app} -d ${POSTGRES_DB:-lexpunch}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: lexpunch-redis
+    restart: unless-stopped
+    ports:
+      - "${REDIS_EXTERNAL_PORT:-6379}:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  face-service:
+    build:
+      context: ./face-service
+    container_name: lexpunch-face-service
+    restart: unless-stopped
+    environment:
+      SERVICE_TOKEN: ${FACE_SERVICE_TOKEN:-change_me_internal_face_service_token}
+      FACE_PROVIDER: ${FACE_PROVIDER:-opencv_onnx}
+      FACE_MATCH_THRESHOLD: ${FACE_MATCH_THRESHOLD:-0.65}
+      FACE_LIVENESS_MIN_SCORE: ${FACE_LIVENESS_MIN_SCORE:-0.60}
+      AWS_REGION: ${AWS_REGION:-ap-south-1}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+    ports:
+      - "${FACE_SERVICE_EXTERNAL_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  backend:
+    build:
+      context: ./backend
+    container_name: lexpunch-backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      face-service:
+        condition: service_healthy
+    environment:
+      SERVER_PORT: 8080
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-lexpunch}
+      POSTGRES_USER: ${POSTGRES_USER:-lexpunch_app}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_strong_db_password}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      JWT_SECRET: ${JWT_SECRET:-replace_with_at_least_64_char_random_hex_or_base64_secret_key_for_hs256}
+      BIOMETRIC_ENCRYPTION_KEY: ${BIOMETRIC_ENCRYPTION_KEY:-MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=}
+      FACE_SERVICE_URL: http://face-service:8000
+      FACE_SERVICE_TOKEN: ${FACE_SERVICE_TOKEN:-change_me_internal_face_service_token}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost,http://localhost:5173,http://localhost:3000}
+      STORAGE_PROVIDER: ${STORAGE_PROVIDER:-local}
+      MEDIA_STORAGE_PATH: /app/media
+      AWS_S3_BUCKET: ${AWS_S3_BUCKET:-}
+      AWS_REGION: ${AWS_REGION:-ap-south-1}
+      RAZORPAY_KEY_ID: ${RAZORPAY_KEY_ID:-}
+      RAZORPAY_KEY_SECRET: ${RAZORPAY_KEY_SECRET:-}
+      RAZORPAY_WEBHOOK_SECRET: ${RAZORPAY_WEBHOOK_SECRET:-}
+      FIREBASE_ENABLED: ${FIREBASE_ENABLED:-false}
+      BOOTSTRAP_SUPER_ADMIN_EMAIL: ${BOOTSTRAP_SUPER_ADMIN_EMAIL:-}
+      BOOTSTRAP_SUPER_ADMIN_PASSWORD: ${BOOTSTRAP_SUPER_ADMIN_PASSWORD:-}
+    ports:
+      - "${BACKEND_EXTERNAL_PORT:-8081}:8080"
+    volumes:
+      - backend_storage:/app/storage
+      - ./media:/app/media
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/actuator/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+
+  admin-dashboard:
+    build:
+      context: ./admin-dashboard
+      args:
+        VITE_API_BASE_URL: /api/v1
+    container_name: lexpunch-admin-dashboard
+    restart: unless-stopped
+    ports:
+      - "${ADMIN_EXTERNAL_PORT:-5173}:80"
+
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: lexpunch-nginx
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+      admin-dashboard:
+        condition: service_started
+    ports:
+      - "${NGINX_HTTP_PORT:-80}:80"
+    volumes:
+      - ./infrastructure/nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+
+volumes:
+  pgdata:
+  redisdata:
+  backend_storage:

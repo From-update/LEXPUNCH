@@ -1,0 +1,39 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+build/
+.expo/
+.expo-shared/
+android/
+ios/
+target/
+*.jar
+!backend/.mvn/wrapper/maven-wrapper.jar
+*.war
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+face-service/models/*.onnx
+
+# Environment & secrets
+.env
+.env.local
+.env.production
+*.pem
+*.key
+*.p12
+*.jks
+google-services.json
+GoogleService-Info.plist
+
+# Logs & OS
+*.log
+*.tsbuildinfo
+.DS_Store
+Thumbs.db
+storage/
+media/

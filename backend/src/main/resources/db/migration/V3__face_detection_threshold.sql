@@ -1,0 +1,2 @@
+ALTER TABLE companies
+    ADD COLUMN IF NOT EXISTS face_detection_threshold NUMERIC(4,3) NOT NULL DEFAULT 0.850;
