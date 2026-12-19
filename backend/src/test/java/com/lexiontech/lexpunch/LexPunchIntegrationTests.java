@@ -3,10 +3,8 @@ package com.lexiontech.lexpunch;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.lexiontech.lexpunch.domain.AttendanceEntity;
-import com.lexiontech.lexpunch.domain.ShiftEntity;
 import com.lexiontech.lexpunch.dto.BiometricDtos.*;
 import com.lexiontech.lexpunch.repository.AttendanceRepository;
-import com.lexiontech.lexpunch.repository.ShiftRepository;
 import com.lexiontech.lexpunch.service.FaceServiceClient;
 import com.lexiontech.lexpunch.service.RazorpayPaymentProvider;
 import io.zonky.test.db.postgres.embedded.EmbeddedPostgres;
@@ -29,7 +27,6 @@ import java.nio.ByteBuffer;
 import java.nio.FloatBuffer;
 import java.time.Instant;
 import java.time.LocalDate;
-import java.time.LocalTime;
 import java.time.temporal.ChronoUnit;
 import java.util.*;
 
@@ -78,9 +75,6 @@ class LexPunchIntegrationTests {
 
     @Autowired
     private ObjectMapper objectMapper;
-
-    @Autowired
-    private ShiftRepository shiftRepository;
 
     @Autowired
     private AttendanceRepository attendanceRepository;
