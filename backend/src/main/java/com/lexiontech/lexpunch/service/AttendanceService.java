@@ -9,27 +9,37 @@ import com.lexiontech.lexpunch.dto.BiometricDtos.FaceVerificationResultDto;
 import com.lexiontech.lexpunch.repository.*;
 import com.lexiontech.lexpunch.security.TenantContext;
 import com.lexiontech.lexpunch.security.TenantGuard;
+import jakarta.persistence.criteria.Predicate;
+import jakarta.persistence.criteria.Root;
+import jakarta.persistence.criteria.Subquery;
+import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.domain.Sort;
 import org.springframework.data.jpa.domain.Specification;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
-
-import jakarta.persistence.criteria.Predicate;
-import jakarta.persistence.criteria.Root;
-import jakarta.persistence.criteria.Subquery;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
 import java.time.*;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 
 @Service
 public class AttendanceService {
 
     private static final DateTimeFormatter LOCAL_TS_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss z");
+    private static final Set<String> VALID_ATTENDANCE_STATUSES = Set.of(
+        "PRESENT", "LATE", "HALF_DAY", "ABSENT", "ON_LEAVE", "HOLIDAY", "WEEKLY_OFF", "UNDER_REVIEW", "REJECTED"
+    );
+    private static final Set<String> MANUAL_OVERRIDE_STATUSES = Set.of(
+        "ABSENT", "ON_LEAVE", "HOLIDAY", "WEEKLY_OFF"
+    );
 
     private final AttendanceRepository attendanceRepository;
     private final AttendancePunchRepository punchRepository;
@@ -47,6 +57,7 @@ public class AttendanceService {
     private final NotificationService notificationService;
     private final TenantGuard tenantGuard;
     private final AuditService auditService;
+    private final TransactionTemplate writeTransaction;
 
     public AttendanceService(
         AttendanceRepository attendanceRepository,
@@ -64,7 +75,8 @@ public class AttendanceService {
         MediaArchiveService mediaArchiveService,
         NotificationService notificationService,
         TenantGuard tenantGuard,
-        AuditService auditService
+        AuditService auditService,
+        PlatformTransactionManager transactionManager
     ) {
         this.attendanceRepository = attendanceRepository;
         this.punchRepository = punchRepository;
@@ -82,29 +94,32 @@ public class AttendanceService {
         this.notificationService = notificationService;
         this.tenantGuard = tenantGuard;
         this.auditService = auditService;
+        this.writeTransaction = new TransactionTemplate(transactionManager);
     }
 
-    @Transactional
     public PunchResponseDto checkIn(PunchRequest req) {
         return handleVerifiedPunch("CHECK_IN", req);
     }
 
-    @Transactional
     public PunchResponseDto checkOut(PunchRequest req) {
         return handleVerifiedPunch("CHECK_OUT", req);
     }
 
+    /**
+     * Runs stateless validation, biometric HTTP verification, GPS checks, and media archiving
+     * outside database locks so slow network calls never exhaust HikariCP connections, then
+     * acquires the pessimistic row lock only for the brief atomic DB write.
+     */
     private PunchResponseDto handleVerifiedPunch(String punchType, PunchRequest req) {
         UUID companyId = tenantGuard.requireCompanyId();
         UUID employeeId = tenantGuard.requireEmployeeId();
 
-        // 1. Idempotency check
+        // 1. Fast idempotency & eligibility preflight (no DB row locks held)
         Optional<AttendancePunchEntity> existingPunch = punchRepository.findByCompanyIdAndIdempotencyKey(companyId, req.idempotencyKey());
         if (existingPunch.isPresent()) {
             return buildExistingPunchResponse(existingPunch.get(), companyId);
         }
 
-        // 2. Validate company, employee, device eligibility
         CompanyEntity company = companyRepository.findByIdAndDeletedAtIsNull(companyId)
             .orElseThrow(() -> new ResourceNotFoundException("Company not found."));
         if (!"ACTIVE".equals(company.getStatus()) && !"TRIAL".equals(company.getStatus())) {
@@ -117,16 +132,16 @@ public class AttendanceService {
             throw new BusinessRuleException(HttpStatus.FORBIDDEN, "ACCOUNT_INACTIVE", "Employee account is inactive.");
         }
 
-        UUID deviceId = validateDeviceIfPresent(companyId, employeeId, req.deviceIdentifier());
+        DeviceEntity activeDevice = validateDeviceReadOnly(companyId, employeeId, req.deviceIdentifier());
         ZoneId zone = safeZone(company.getTimezone());
         Instant serverNow = Instant.now();
         LocalDate localToday = serverNow.atZone(zone).toLocalDate();
 
-        // 3. Resolve attendance row (handling overnight shifts on CHECK_OUT)
-        AttendanceEntity attendance = resolveAttendanceRecordForPunch(companyId, emp, punchType, localToday);
-        validatePunchSequence(attendance, punchType);
+        // Preflight punch sequence before slow biometric HTTP verification
+        AttendanceEntity peekAtt = peekAttendanceRecordForPunch(companyId, emp, punchType, localToday, serverNow, zone);
+        validatePunchSequence(peekAtt, punchType);
 
-        // 4. Server-authoritative biometric face + liveness verification
+        // 2. External Face & Liveness Verification (runs outside DB write lock)
         FaceVerificationResultDto faceRes = faceBiometricService.verifyEmployeeFace(
             companyId, employeeId, req.framesB64(), req.challengeType(), req.livenessSessionId()
         );
@@ -135,7 +150,7 @@ public class AttendanceService {
             throw new BusinessRuleException(HttpStatus.UNPROCESSABLE_ENTITY, code, faceRes.message());
         }
 
-        // 5. GPS & Geofence evaluation
+        // 3. GPS & Geofence evaluation
         ShiftGeofenceService.GeofenceCheckResult geo = shiftGeofenceService.evaluateLocation(
             companyId, emp.getBranchId(), req.latitude(), req.longitude(), req.gpsAccuracyMeters()
         );
@@ -169,100 +184,103 @@ public class AttendanceService {
             }
         }
 
-        // 6. Persist attendance summary (if new) + immutable punch record
-        ShiftEntity shift = shiftGeofenceService.resolveEmployeeShift(companyId, emp,
-            attendance != null ? attendance.getAttendanceDate() : localToday);
-        if (attendance == null) {
-            attendance = new AttendanceEntity();
-            attendance.setCompanyId(companyId);
-            attendance.setEmployeeId(employeeId);
-            attendance.setBranchId(emp.getBranchId());
-            attendance.setShiftId(shift != null ? shift.getId() : null);
-            attendance.setAttendanceDate(localToday);
-            attendance.setStatus(needsException ? "UNDER_REVIEW" : "PRESENT");
-            attendance.setCurrentPunchState("NOT_CHECKED_IN");
-            attendance = attendanceRepository.save(attendance);
-        }
-
-        String approvalStatus = needsException ? "UNDER_REVIEW" : "APPROVED";
-
-        AttendancePunchEntity punch = new AttendancePunchEntity();
-        punch.setCompanyId(companyId);
-        punch.setAttendanceId(attendance.getId());
-        punch.setEmployeeId(employeeId);
-        punch.setBranchId(emp.getBranchId());
-        punch.setDeviceId(deviceId);
-        punch.setGeofenceId(geo.matchedGeofence() != null ? geo.matchedGeofence().getId() : null);
-        punch.setPunchType(punchType);
-        punch.setIdempotencyKey(req.idempotencyKey());
-        punch.setServerTimestamp(serverNow);
-        punch.setClientCapturedAt(serverNow);
-        punch.setOfflineSync(false);
-        punch.setVerificationMethod("FACE_AND_GPS");
-        punch.setFaceVerified(faceRes.matched());
-        punch.setFaceConfidence(BigDecimal.valueOf(faceRes.confidence()));
-        punch.setLivenessPassed(faceRes.livenessPassed());
-        punch.setLivenessScore(BigDecimal.valueOf(faceRes.livenessScore()));
-        punch.setFaceProvider(faceRes.provider());
-        punch.setLatitude(BigDecimal.valueOf(req.latitude()));
-        punch.setLongitude(BigDecimal.valueOf(req.longitude()));
-        punch.setGpsAccuracyMeters(BigDecimal.valueOf(req.gpsAccuracyMeters()));
-        punch.setDistanceFromGeofenceMeters(BigDecimal.valueOf(geo.nearestDistanceMeters()));
-        punch.setGeofencePassed(geo.passed());
-        punch.setMockLocationDetected(mockDetected);
-        if (!suspiciousFlags.isEmpty()) punch.setSuspiciousFlags(suspiciousFlags);
+        // 4. Media compression & disk archiving outside DB lock
         String snapshotKey = mediaArchiveService.storeCapturedFace(
             companyId, emp, punchType.toLowerCase(), faceRes.compressedImageB64(),
             req.framesB64() != null && !req.framesB64().isEmpty() ? req.framesB64().get(0) : null
         );
-        punch.setSnapshotMediaPath(snapshotKey);
-        punch.setApprovalStatus(approvalStatus);
-        punch = punchRepository.save(punch);
+        UUID deviceId = activeDevice != null ? activeDevice.getId() : null;
 
-        if (needsException) {
-            AttendanceExceptionEntity ex = new AttendanceExceptionEntity();
-            ex.setCompanyId(companyId);
-            ex.setEmployeeId(employeeId);
-            ex.setAttendanceId(attendance.getId());
-            ex.setPunchId(punch.getId());
-            ex.setExceptionType(mockDetected ? "SUSPICIOUS_GPS"
-                : (!geo.passed() ? "OUTSIDE_GEOFENCE"
-                : ("MANUAL_REVIEW".equals(faceRes.decision()) ? "FACE_VERIFICATION_FAILED" : "SUSPICIOUS_GPS")));
-            ex.setRequestedPunchType(punchType);
-            ex.setRequestedTimestamp(serverNow);
-            ex.setReason(req.exceptionReason() != null && !req.exceptionReason().isBlank()
-                ? req.exceptionReason() : "Automatic exception triggered by verification rules");
-            ex.setEvidenceMetadata(Map.of(
-                "distanceMeters", geo.nearestDistanceMeters(),
-                "gpsAccuracyMeters", req.gpsAccuracyMeters(),
-                "faceConfidence", faceRes.confidence(),
-                "mockLocationDetected", mockDetected
-            ));
-            exceptionRepository.save(ex);
-        }
+        // 5. Atomic database persistence under pessimistic row lock
+        return writeTransaction.execute(status -> {
+            Optional<AttendancePunchEntity> raceDup = punchRepository.findByCompanyIdAndIdempotencyKey(companyId, req.idempotencyKey());
+            if (raceDup.isPresent()) {
+                return buildExistingPunchResponse(raceDup.get(), companyId);
+            }
 
-        // Update state & recalculate metrics
-        attendance.setCurrentPunchState("CHECK_IN".equals(punchType) ? "CHECKED_IN" : "CHECKED_OUT");
-        recalculateAttendance(attendance, shift, zone);
-        if (needsException) {
-            attendance.setStatus("UNDER_REVIEW");
-        }
-        attendance = attendanceRepository.save(attendance);
+            if (deviceId != null) {
+                deviceRepository.findByCompanyIdAndEmployeeIdAndDeviceIdentifier(
+                    companyId, employeeId, req.deviceIdentifier().trim()
+                ).ifPresent(d -> {
+                    d.setLastSeenAt(serverNow);
+                    deviceRepository.save(d);
+                });
+            }
 
-        auditService.record(companyId, "ATTENDANCE_" + punchType, "ATTENDANCE_PUNCH", punch.getId(), null,
-            Map.of("approvalStatus", approvalStatus, "faceConfidence", faceRes.confidence(), "distanceMeters", geo.nearestDistanceMeters()),
-            null);
+            AttendanceEntity attendance = resolveAttendanceRecordForPunchLocked(
+                companyId, emp, punchType, localToday, serverNow, zone
+            );
+            validatePunchSequence(attendance, punchType);
 
-        String localTs = serverNow.atZone(zone).format(LOCAL_TS_FMT);
-        return new PunchResponseDto(
-            punch.getId(), attendance.getId(), punchType, approvalStatus,
-            attendance.getCurrentPunchState(), serverNow, localTs,
-            faceRes.matched(), faceRes.confidence(), faceRes.livenessPassed(),
-            geo.passed(), geo.nearestDistanceMeters(), needsException,
-            needsException
-                ? "Punch recorded and sent for manager review."
-                : ("CHECK_IN".equals(punchType) ? "Checked in successfully." : "Checked out successfully.")
-        );
+            LocalDate effectiveDate = attendance != null
+                ? attendance.getAttendanceDate()
+                : resolveEffectiveShiftDate(companyId, emp, localToday, serverNow, zone);
+            ShiftEntity shift = shiftGeofenceService.resolveEmployeeShift(companyId, emp, effectiveDate);
+
+            if (attendance == null) {
+                attendance = createAttendanceRecord(
+                    companyId, emp, shift, effectiveDate, needsException ? "UNDER_REVIEW" : "PRESENT"
+                );
+            }
+
+            String approvalStatus = needsException ? "UNDER_REVIEW" : "APPROVED";
+
+            AttendancePunchEntity punch = buildPunchEntity(
+                companyId, attendance.getId(), emp, deviceId,
+                geo.matchedGeofence() != null ? geo.matchedGeofence().getId() : null,
+                punchType, req.idempotencyKey(), serverNow, serverNow,
+                false, 0, "FACE_AND_GPS",
+                faceRes.matched(), faceRes.confidence(), faceRes.livenessPassed(), faceRes.livenessScore(), faceRes.provider(),
+                req.latitude(), req.longitude(), req.gpsAccuracyMeters(), geo.nearestDistanceMeters(),
+                geo.passed(), mockDetected, suspiciousFlags.isEmpty() ? null : suspiciousFlags,
+                snapshotKey, approvalStatus
+            );
+            punch = punchRepository.save(punch);
+
+            if (needsException) {
+                AttendanceExceptionEntity ex = new AttendanceExceptionEntity();
+                ex.setCompanyId(companyId);
+                ex.setEmployeeId(employeeId);
+                ex.setAttendanceId(attendance.getId());
+                ex.setPunchId(punch.getId());
+                ex.setExceptionType(mockDetected ? "SUSPICIOUS_GPS"
+                    : (!geo.passed() ? "OUTSIDE_GEOFENCE"
+                    : ("MANUAL_REVIEW".equals(faceRes.decision()) ? "FACE_VERIFICATION_FAILED" : "SUSPICIOUS_GPS")));
+                ex.setRequestedPunchType(punchType);
+                ex.setRequestedTimestamp(serverNow);
+                ex.setReason(req.exceptionReason() != null && !req.exceptionReason().isBlank()
+                    ? req.exceptionReason() : "Automatic exception triggered by verification rules");
+                ex.setEvidenceMetadata(Map.of(
+                    "distanceMeters", geo.nearestDistanceMeters(),
+                    "gpsAccuracyMeters", req.gpsAccuracyMeters(),
+                    "faceConfidence", faceRes.confidence(),
+                    "mockLocationDetected", mockDetected
+                ));
+                exceptionRepository.save(ex);
+            }
+
+            attendance.setCurrentPunchState(nextPunchState(punchType));
+            recalculateAttendance(attendance, shift, zone, true);
+            if (needsException) {
+                attendance.setStatus("UNDER_REVIEW");
+            }
+            attendance = attendanceRepository.save(attendance);
+
+            auditService.record(companyId, "ATTENDANCE_" + punchType, "ATTENDANCE_PUNCH", punch.getId(), null,
+                Map.of("approvalStatus", approvalStatus, "faceConfidence", faceRes.confidence(), "distanceMeters", geo.nearestDistanceMeters()),
+                null);
+
+            String localTs = serverNow.atZone(zone).format(LOCAL_TS_FMT);
+            return new PunchResponseDto(
+                punch.getId(), attendance.getId(), punchType, approvalStatus,
+                attendance.getCurrentPunchState(), serverNow, localTs,
+                faceRes.matched(), faceRes.confidence(), faceRes.livenessPassed(),
+                geo.passed(), geo.nearestDistanceMeters(), needsException,
+                needsException
+                    ? "Punch recorded and sent for manager review."
+                    : ("CHECK_IN".equals(punchType) ? "Checked in successfully." : "Checked out successfully.")
+            );
+        });
     }
 
     @Transactional
@@ -282,38 +300,37 @@ public class AttendanceService {
 
         CompanyEntity company = companyRepository.findByIdAndDeletedAtIsNull(companyId)
             .orElseThrow(() -> new ResourceNotFoundException("Company not found."));
+        if (!"ACTIVE".equals(company.getStatus()) && !"TRIAL".equals(company.getStatus())) {
+            throw new BusinessRuleException(HttpStatus.FORBIDDEN, "ACCOUNT_INACTIVE", "Company account is inactive.");
+        }
         EmployeeEntity emp = employeeRepository.findByIdAndCompanyIdAndDeletedAtIsNull(employeeId, companyId)
             .orElseThrow(() -> new ResourceNotFoundException("Employee profile not found."));
+        if (!"ACTIVE".equals(emp.getStatus())) {
+            throw new BusinessRuleException(HttpStatus.FORBIDDEN, "ACCOUNT_INACTIVE", "Employee account is inactive.");
+        }
+
         ZoneId zone = safeZone(company.getTimezone());
         Instant now = Instant.now();
         LocalDate localToday = now.atZone(zone).toLocalDate();
 
-        AttendanceEntity attendance = resolveAttendanceRecordForPunch(companyId, emp, action, localToday);
+        AttendanceEntity attendance = resolveAttendanceRecordForPunchLocked(companyId, emp, action, localToday, now, zone);
         validatePunchSequence(attendance, action);
 
-        UUID deviceId = validateDeviceIfPresent(companyId, employeeId, req.deviceIdentifier());
+        UUID deviceId = touchDeviceIfPresent(companyId, employeeId, req.deviceIdentifier(), now);
         ShiftEntity shift = shiftGeofenceService.resolveEmployeeShift(companyId, emp, attendance.getAttendanceDate());
 
-        AttendancePunchEntity punch = new AttendancePunchEntity();
-        punch.setCompanyId(companyId);
-        punch.setAttendanceId(attendance.getId());
-        punch.setEmployeeId(employeeId);
-        punch.setBranchId(emp.getBranchId());
-        punch.setDeviceId(deviceId);
-        punch.setPunchType(action);
-        punch.setIdempotencyKey(req.idempotencyKey());
-        punch.setServerTimestamp(now);
-        punch.setClientCapturedAt(now);
-        punch.setVerificationMethod("FACE_AND_GPS");
-        if (req.latitude() != null) punch.setLatitude(BigDecimal.valueOf(req.latitude()));
-        if (req.longitude() != null) punch.setLongitude(BigDecimal.valueOf(req.longitude()));
-        if (req.gpsAccuracyMeters() != null) punch.setGpsAccuracyMeters(BigDecimal.valueOf(req.gpsAccuracyMeters()));
-        punch.setGeofencePassed(true);
-        punch.setApprovalStatus("APPROVED");
+        AttendancePunchEntity punch = buildPunchEntity(
+            companyId, attendance.getId(), emp, deviceId, null,
+            action, req.idempotencyKey(), now, now,
+            false, 0, "FACE_AND_GPS",
+            false, null, false, null, null,
+            req.latitude(), req.longitude(), req.gpsAccuracyMeters(), null,
+            true, false, null, null, "APPROVED"
+        );
         punch = punchRepository.save(punch);
 
-        attendance.setCurrentPunchState("BREAK_START".equals(action) ? "ON_BREAK" : "CHECKED_IN");
-        recalculateAttendance(attendance, shift, zone);
+        attendance.setCurrentPunchState(nextPunchState(action));
+        recalculateAttendance(attendance, shift, zone, true);
         attendance = attendanceRepository.save(attendance);
 
         return new PunchResponseDto(
@@ -358,6 +375,17 @@ public class AttendanceService {
                 continue;
             }
 
+            LocalDate captureDate = item.clientCapturedAt().atZone(zone).toLocalDate();
+            AttendanceEntity att = resolveAttendanceRecordForPunchLocked(
+                companyId, emp, punchType, captureDate, item.clientCapturedAt(), zone
+            );
+            try {
+                validatePunchSequence(att, punchType);
+            } catch (BusinessRuleException seqEx) {
+                results.add(new OfflineSyncItemResult(item.idempotencyKey(), "REJECTED", seqEx.getMessage(), null));
+                continue;
+            }
+
             // Evaluate face evidence if present, otherwise NEVER auto-approve
             boolean faceMatched = false;
             double faceConf = 0.0;
@@ -390,51 +418,33 @@ public class AttendanceService {
             boolean fullyVerified = faceMatched && livenessOk && geo.passed() && geo.accuracyAcceptable() && !mockDetected && !delayed;
             String approvalStatus = fullyVerified ? "APPROVED" : "UNDER_REVIEW";
 
-            LocalDate captureDate = item.clientCapturedAt().atZone(zone).toLocalDate();
-            AttendanceEntity att = attendanceRepository.findForUpdate(companyId, employeeId, captureDate).orElse(null);
-            ShiftEntity shift = shiftGeofenceService.resolveEmployeeShift(companyId, emp, captureDate);
+            LocalDate effectiveDate = att != null
+                ? att.getAttendanceDate()
+                : resolveEffectiveShiftDate(companyId, emp, captureDate, item.clientCapturedAt(), zone);
+            ShiftEntity shift = shiftGeofenceService.resolveEmployeeShift(companyId, emp, effectiveDate);
             if (att == null) {
-                att = new AttendanceEntity();
-                att.setCompanyId(companyId);
-                att.setEmployeeId(employeeId);
-                att.setBranchId(emp.getBranchId());
-                att.setShiftId(shift != null ? shift.getId() : null);
-                att.setAttendanceDate(captureDate);
-                att.setStatus(fullyVerified ? "PRESENT" : "UNDER_REVIEW");
-                att.setCurrentPunchState("NOT_CHECKED_IN");
-                att = attendanceRepository.save(att);
+                att = createAttendanceRecord(
+                    companyId, emp, shift, effectiveDate, fullyVerified ? "PRESENT" : "UNDER_REVIEW"
+                );
             }
 
-            AttendancePunchEntity punch = new AttendancePunchEntity();
-            punch.setCompanyId(companyId);
-            punch.setAttendanceId(att.getId());
-            punch.setEmployeeId(employeeId);
-            punch.setBranchId(emp.getBranchId());
-            punch.setGeofenceId(geo.matchedGeofence() != null ? geo.matchedGeofence().getId() : null);
-            punch.setPunchType(punchType);
-            punch.setIdempotencyKey(item.idempotencyKey());
-            punch.setServerTimestamp(serverNow);
-            punch.setClientCapturedAt(item.clientCapturedAt());
-            punch.setOfflineSync(true);
-            punch.setOfflineDelaySeconds((int) delaySec);
-            punch.setVerificationMethod("OFFLINE_QUEUED");
-            punch.setFaceVerified(faceMatched);
-            punch.setFaceConfidence(BigDecimal.valueOf(faceConf));
-            punch.setLivenessPassed(livenessOk);
-            punch.setFaceProvider(faceProvider);
-            punch.setLatitude(BigDecimal.valueOf(item.latitude()));
-            punch.setLongitude(BigDecimal.valueOf(item.longitude()));
-            punch.setGpsAccuracyMeters(BigDecimal.valueOf(item.gpsAccuracyMeters()));
-            punch.setDistanceFromGeofenceMeters(BigDecimal.valueOf(geo.nearestDistanceMeters()));
-            punch.setGeofencePassed(geo.passed());
-            punch.setMockLocationDetected(mockDetected);
-            punch.setSuspiciousFlags(Map.of("offlineDelaySeconds", delaySec, "delayed", delayed, "faceVerified", faceMatched));
-            if (item.framesB64() != null && !item.framesB64().isEmpty()) {
-                punch.setSnapshotMediaPath(mediaArchiveService.storeCapturedFace(
+            String snapshotKey = (item.framesB64() != null && !item.framesB64().isEmpty())
+                ? mediaArchiveService.storeCapturedFace(
                     companyId, emp, punchType.toLowerCase(), compressedB64, item.framesB64().get(0)
-                ));
-            }
-            punch.setApprovalStatus(approvalStatus);
+                )
+                : null;
+
+            AttendancePunchEntity punch = buildPunchEntity(
+                companyId, att.getId(), emp, null,
+                geo.matchedGeofence() != null ? geo.matchedGeofence().getId() : null,
+                punchType, item.idempotencyKey(), serverNow, item.clientCapturedAt(),
+                true, (int) delaySec, "OFFLINE_QUEUED",
+                faceMatched, faceConf, livenessOk, null, faceProvider,
+                item.latitude(), item.longitude(), item.gpsAccuracyMeters(), geo.nearestDistanceMeters(),
+                geo.passed(), mockDetected,
+                Map.of("offlineDelaySeconds", delaySec, "delayed", delayed, "faceVerified", faceMatched),
+                snapshotKey, approvalStatus
+            );
             punch = punchRepository.save(punch);
 
             if (!fullyVerified) {
@@ -456,13 +466,12 @@ public class AttendanceService {
                 exceptionRepository.save(ex);
                 att.setStatus("UNDER_REVIEW");
             }
-            if ("CHECK_IN".equals(punchType)) att.setCurrentPunchState("CHECKED_IN");
-            else if ("CHECK_OUT".equals(punchType)) att.setCurrentPunchState("CHECKED_OUT");
-            else if ("BREAK_START".equals(punchType)) att.setCurrentPunchState("ON_BREAK");
-            else if ("BREAK_END".equals(punchType)) att.setCurrentPunchState("CHECKED_IN");
 
-            recalculateAttendance(att, shift, zone);
-            if (!fullyVerified) att.setStatus("UNDER_REVIEW");
+            att.setCurrentPunchState(nextPunchState(punchType));
+            recalculateAttendance(att, shift, zone, true);
+            if (!fullyVerified) {
+                att.setStatus("UNDER_REVIEW");
+            }
             attendanceRepository.save(att);
 
             results.add(new OfflineSyncItemResult(
@@ -492,7 +501,7 @@ public class AttendanceService {
         ex.setCompanyId(companyId);
         ex.setEmployeeId(employeeId);
         ex.setExceptionType("MANUAL_ATTENDANCE_REQUEST");
-        ex.setRequestedPunchType(req.punchType().toUpperCase());
+        ex.setRequestedPunchType(req.punchType().trim().toUpperCase());
         ex.setRequestedTimestamp(req.requestedTimestamp());
         ex.setReason(req.reason().trim());
         Map<String, Object> meta = new LinkedHashMap<>();
@@ -533,49 +542,82 @@ public class AttendanceService {
         EmployeeEntity emp = employeeRepository.findByIdAndCompanyIdAndDeletedAtIsNull(ex.getEmployeeId(), companyId)
             .orElseThrow(() -> new ResourceNotFoundException("Employee not found."));
 
+        // Keep immutable punch record updated with manager approval/rejection decision
+        if (ex.getPunchId() != null) {
+            punchRepository.findById(ex.getPunchId())
+                .filter(p -> companyId.equals(p.getCompanyId()))
+                .ifPresent(p -> {
+                    p.setApprovalStatus(decision);
+                    if ("REJECTED".equals(decision) && req.remarks() != null && !req.remarks().isBlank()) {
+                        p.setRejectionReason(req.remarks().trim());
+                    }
+                    punchRepository.save(p);
+                });
+        }
+
         if ("MANUAL_ATTENDANCE_REQUEST".equals(ex.getExceptionType()) && "APPROVED".equals(decision)) {
             Instant ts = ex.getRequestedTimestamp() != null ? ex.getRequestedTimestamp() : Instant.now();
-            LocalDate date = ts.atZone(zone).toLocalDate();
-            AttendanceEntity att = attendanceRepository.findForUpdate(companyId, emp.getId(), date).orElse(null);
-            ShiftEntity shift = shiftGeofenceService.resolveEmployeeShift(companyId, emp, date);
-            if (att == null) {
-                att = new AttendanceEntity();
-                att.setCompanyId(companyId);
-                att.setEmployeeId(emp.getId());
-                att.setBranchId(emp.getBranchId());
-                att.setShiftId(shift != null ? shift.getId() : null);
-                att.setAttendanceDate(date);
-                att.setStatus("PRESENT");
-                att = attendanceRepository.save(att);
-            }
+            LocalDate localDate = ts.atZone(zone).toLocalDate();
             String pType = ex.getRequestedPunchType() != null ? ex.getRequestedPunchType() : "CHECK_IN";
-            AttendancePunchEntity manualPunch = new AttendancePunchEntity();
-            manualPunch.setCompanyId(companyId);
-            manualPunch.setAttendanceId(att.getId());
-            manualPunch.setEmployeeId(emp.getId());
-            manualPunch.setBranchId(emp.getBranchId());
-            manualPunch.setPunchType(pType);
-            manualPunch.setIdempotencyKey("manual-" + ex.getId());
-            manualPunch.setServerTimestamp(ts);
-            manualPunch.setClientCapturedAt(ts);
-            manualPunch.setVerificationMethod("MANUAL_EXCEPTION");
-            manualPunch.setApprovalStatus("APPROVED");
+
+            AttendanceEntity att = resolveAttendanceRecordForPunchLocked(companyId, emp, pType, localDate, ts, zone);
+            LocalDate effectiveDate = att != null
+                ? att.getAttendanceDate()
+                : resolveEffectiveShiftDate(companyId, emp, localDate, ts, zone);
+            ShiftEntity shift = shiftGeofenceService.resolveEmployeeShift(companyId, emp, effectiveDate);
+            if (att == null) {
+                att = createAttendanceRecord(companyId, emp, shift, effectiveDate, "PRESENT");
+            }
+
+            AttendancePunchEntity manualPunch = buildPunchEntity(
+                companyId, att.getId(), emp, null, null,
+                pType, "manual-" + ex.getId(), ts, ts,
+                false, 0, "MANUAL_EXCEPTION",
+                false, null, false, null, null,
+                null, null, null, null,
+                true, false, null, null, "APPROVED"
+            );
             punchRepository.save(manualPunch);
 
-            att.setCurrentPunchState("CHECK_IN".equals(pType) ? "CHECKED_IN" : "CHECKED_OUT");
-            recalculateAttendance(att, shift, zone);
+            att.setCurrentPunchState(nextPunchState(pType));
+            recalculateAttendance(att, shift, zone, false);
             attendanceRepository.save(att);
+
             ex.setAttendanceId(att.getId());
             exceptionRepository.save(ex);
         } else if (ex.getAttendanceId() != null) {
             attendanceRepository.findByIdAndCompanyId(ex.getAttendanceId(), companyId).ifPresent(att -> {
-                if ("APPROVED".equals(decision)) {
-                    ShiftEntity shift = att.getShiftId() != null
-                        ? shiftRepository.findByIdAndCompanyIdAndDeletedAtIsNull(att.getShiftId(), companyId).orElse(null)
-                        : null;
-                    recalculateAttendance(att, shift, zone);
-                } else {
+                ShiftEntity shift = att.getShiftId() != null
+                    ? shiftRepository.findByIdAndCompanyIdAndDeletedAtIsNull(att.getShiftId(), companyId).orElse(null)
+                    : shiftGeofenceService.resolveEmployeeShift(companyId, emp, att.getAttendanceDate());
+
+                List<AttendancePunchEntity> punches = punchRepository
+                    .findByCompanyIdAndAttendanceIdOrderByServerTimestampAsc(companyId, att.getId());
+                List<AttendancePunchEntity> nonRejected = punches.stream()
+                    .filter(p -> !"REJECTED".equals(p.getApprovalStatus()))
+                    .toList();
+
+                if ("REJECTED".equals(decision) && nonRejected.isEmpty()) {
+                    att.setFirstCheckInAt(null);
+                    att.setLastCheckOutAt(null);
+                    att.setTotalWorkMinutes(0);
+                    att.setTotalBreakMinutes(0);
+                    att.setLateMinutes(0);
+                    att.setEarlyDepartureMinutes(0);
+                    att.setOvertimeMinutes(0);
+                    att.setCurrentPunchState("NOT_CHECKED_IN");
                     att.setStatus("REJECTED");
+                } else {
+                    if (!nonRejected.isEmpty()) {
+                        AttendancePunchEntity latest = nonRejected.get(nonRejected.size() - 1);
+                        att.setCurrentPunchState(nextPunchState(latest.getPunchType()));
+                    }
+                    boolean hasRemainingUnderReview = nonRejected.stream()
+                        .anyMatch(p -> "UNDER_REVIEW".equals(p.getApprovalStatus()));
+                    recalculateAttendance(att, shift, zone, hasRemainingUnderReview);
+                    if (hasRemainingUnderReview) {
+                        att.setStatus("UNDER_REVIEW");
+                    }
                 }
                 attendanceRepository.save(att);
             });
@@ -606,9 +648,15 @@ public class AttendanceService {
             .orElseThrow(() -> new ResourceNotFoundException("Company not found."));
         ZoneId zone = safeZone(company.getTimezone());
 
+        boolean explicitStatusOverride = false;
         if (req.status() != null && !req.status().isBlank()) {
-            recordCorrection(companyId, att, "status", att.getStatus(), req.status().toUpperCase(), req.reason(), actorUserId);
-            att.setStatus(req.status().toUpperCase());
+            String nextStatus = req.status().trim().toUpperCase();
+            if (!VALID_ATTENDANCE_STATUSES.contains(nextStatus)) {
+                throw new BusinessRuleException("INVALID_ATTENDANCE_STATUS", "Unsupported attendance status: " + req.status());
+            }
+            recordCorrection(companyId, att, "status", att.getStatus(), nextStatus, req.reason(), actorUserId);
+            att.setStatus(nextStatus);
+            explicitStatusOverride = true;
         }
         if (req.firstCheckInAt() != null) {
             recordCorrection(companyId, att, "first_check_in_at",
@@ -623,6 +671,9 @@ public class AttendanceService {
             att.setLastCheckOutAt(req.lastCheckOutAt());
         }
         if (req.totalBreakMinutes() != null) {
+            if (req.totalBreakMinutes() < 0) {
+                throw new BusinessRuleException("INVALID_BREAK_MINUTES", "Break minutes cannot be negative.");
+            }
             recordCorrection(companyId, att, "total_break_minutes",
                 String.valueOf(att.getTotalBreakMinutes()),
                 String.valueOf(req.totalBreakMinutes()), req.reason(), actorUserId);
@@ -630,9 +681,20 @@ public class AttendanceService {
         }
 
         if (att.getFirstCheckInAt() != null && att.getLastCheckOutAt() != null) {
-            int gross = (int) Math.max(0, Duration.between(att.getFirstCheckInAt(), att.getLastCheckOutAt()).toMinutes());
+            if (att.getLastCheckOutAt().isBefore(att.getFirstCheckInAt())) {
+                throw new BusinessRuleException("INVALID_TIME_RANGE", "Check-out time cannot be earlier than check-in time.");
+            }
+            int gross = (int) Duration.between(att.getFirstCheckInAt(), att.getLastCheckOutAt()).toMinutes();
             att.setTotalWorkMinutes(Math.max(0, gross - att.getTotalBreakMinutes()));
         }
+
+        EmployeeEntity emp = employeeRepository.findByIdAndCompanyIdAndDeletedAtIsNull(att.getEmployeeId(), companyId).orElse(null);
+        ShiftEntity shift = att.getShiftId() != null
+            ? shiftRepository.findByIdAndCompanyIdAndDeletedAtIsNull(att.getShiftId(), companyId).orElse(null)
+            : (emp != null ? shiftGeofenceService.resolveEmployeeShift(companyId, emp, att.getAttendanceDate()) : null);
+
+        boolean preserveStatus = explicitStatusOverride || MANUAL_OVERRIDE_STATUSES.contains(att.getStatus());
+        applyShiftMetrics(att, shift, zone, preserveStatus);
 
         att.setManualCorrected(true);
         att.setLastCorrectedBy(actorUserId);
@@ -641,7 +703,7 @@ public class AttendanceService {
         att = attendanceRepository.save(att);
 
         auditService.record(companyId, "ATTENDANCE_CORRECTED", "ATTENDANCE", att.getId(), null,
-            Map.of("status", att.getStatus(), "workMinutes", att.getTotalWorkMinutes()), req.reason());
+            Map.of("status", att.getStatus(), "workMinutes", att.getTotalWorkMinutes(), "lateMinutes", att.getLateMinutes()), req.reason());
 
         return toSummaryDto(att);
     }
@@ -658,7 +720,6 @@ public class AttendanceService {
         ZoneId zone = safeZone(company.getTimezone());
         LocalDate today = LocalDate.now(zone);
 
-        // Check active overnight shift from yesterday if open
         AttendanceEntity active = attendanceRepository
             .findByCompanyIdAndEmployeeIdAndAttendanceDate(companyId, employeeId, today)
             .orElse(null);
@@ -765,51 +826,193 @@ public class AttendanceService {
             : PageRequest.of(pageable.getPageNumber(), pageable.getPageSize(),
                 Sort.by(Sort.Order.desc("attendanceDate"), Sort.Order.desc("updatedAt")));
 
-        return PageResponse.from(attendanceRepository.findAll(spec, sorted).map(this::toSummaryDto));
+        Page<AttendanceEntity> page = attendanceRepository.findAll(spec, sorted);
+        Map<UUID, EmployeeEntity> empMap = loadEmployeeMap(page.getContent().stream().map(AttendanceEntity::getEmployeeId).toList());
+        Map<UUID, String> branchNames = branchRepository.findByCompanyIdAndDeletedAtIsNullOrderByNameAsc(companyId)
+            .stream().collect(Collectors.toMap(BranchEntity::getId, BranchEntity::getName, (a, b) -> a));
+        Map<UUID, String> deptNames = departmentRepository.findByCompanyIdAndDeletedAtIsNullOrderByNameAsc(companyId)
+            .stream().collect(Collectors.toMap(DepartmentEntity::getId, DepartmentEntity::getName, (a, b) -> a));
+
+        return PageResponse.from(page.map(a -> toSummaryDto(a, empMap, branchNames, deptNames)));
     }
 
     @Transactional(readOnly = true)
     public PageResponse<AttendancePunchDto> listPunches(UUID employeeId, Pageable pageable) {
         UUID companyId = tenantGuard.requireCompanyId();
-        if (employeeId != null) {
-            return PageResponse.from(punchRepository.findByCompanyIdAndEmployeeIdOrderByServerTimestampDesc(companyId, employeeId, pageable)
-                .map(this::toPunchDto));
-        }
-        return PageResponse.from(punchRepository.findByCompanyIdOrderByServerTimestampDesc(companyId, pageable)
-            .map(this::toPunchDto));
+        Page<AttendancePunchEntity> page = employeeId != null
+            ? punchRepository.findByCompanyIdAndEmployeeIdOrderByServerTimestampDesc(companyId, employeeId, pageable)
+            : punchRepository.findByCompanyIdOrderByServerTimestampDesc(companyId, pageable);
+
+        Map<UUID, EmployeeEntity> empMap = loadEmployeeMap(page.getContent().stream().map(AttendancePunchEntity::getEmployeeId).toList());
+        return PageResponse.from(page.map(p -> toPunchDto(p, empMap)));
     }
 
     @Transactional(readOnly = true)
     public PageResponse<AttendanceExceptionDto> listExceptions(String status, Pageable pageable) {
         UUID companyId = tenantGuard.requireCompanyId();
+        Page<AttendanceExceptionEntity> page;
         if (tenantGuard.hasRole("EMPLOYEE") && !tenantGuard.hasRole("COMPANY_ADMIN")
             && !tenantGuard.hasRole("HR_MANAGER") && !tenantGuard.hasRole("DEPARTMENT_MANAGER")) {
-            return PageResponse.from(exceptionRepository.findByCompanyIdAndEmployeeIdOrderByCreatedAtDesc(
-                companyId, tenantGuard.requireEmployeeId(), pageable).map(this::toExceptionDto));
+            page = exceptionRepository.findByCompanyIdAndEmployeeIdOrderByCreatedAtDesc(
+                companyId, tenantGuard.requireEmployeeId(), pageable);
+        } else if (status != null && !status.isBlank()) {
+            page = exceptionRepository.findByCompanyIdAndStatusOrderByCreatedAtDesc(companyId, status.trim().toUpperCase(), pageable);
+        } else {
+            page = exceptionRepository.findByCompanyIdOrderByCreatedAtDesc(companyId, pageable);
         }
-        if (status != null && !status.isBlank()) {
-            return PageResponse.from(exceptionRepository.findByCompanyIdAndStatusOrderByCreatedAtDesc(companyId, status.toUpperCase(), pageable)
-                .map(this::toExceptionDto));
-        }
-        return PageResponse.from(exceptionRepository.findByCompanyIdOrderByCreatedAtDesc(companyId, pageable)
-            .map(this::toExceptionDto));
+
+        Map<UUID, EmployeeEntity> empMap = loadEmployeeMap(page.getContent().stream().map(AttendanceExceptionEntity::getEmployeeId).toList());
+        return PageResponse.from(page.map(e -> toExceptionDto(e, empMap)));
     }
 
-    private AttendanceEntity resolveAttendanceRecordForPunch(UUID companyId, EmployeeEntity emp, String punchType, LocalDate today) {
-        AttendanceEntity todayRec = attendanceRepository.findForUpdate(companyId, emp.getId(), today).orElse(null);
+    private AttendanceEntity peekAttendanceRecordForPunch(
+        UUID companyId, EmployeeEntity emp, String punchType, LocalDate localToday, Instant captureTs, ZoneId zone
+    ) {
+        return resolveAttendanceRecord(companyId, emp, punchType, localToday, captureTs, zone, false);
+    }
+
+    private AttendanceEntity resolveAttendanceRecordForPunchLocked(
+        UUID companyId, EmployeeEntity emp, String punchType, LocalDate localToday, Instant captureTs, ZoneId zone
+    ) {
+        return resolveAttendanceRecord(companyId, emp, punchType, localToday, captureTs, zone, true);
+    }
+
+    private AttendanceEntity resolveAttendanceRecord(
+        UUID companyId, EmployeeEntity emp, String punchType, LocalDate localToday, Instant captureTs, ZoneId zone, boolean lock
+    ) {
+        LocalDate candidateDate = "CHECK_IN".equals(punchType)
+            ? resolveEffectiveShiftDate(companyId, emp, localToday, captureTs, zone)
+            : localToday;
+
+        Optional<AttendanceEntity> current = lock
+            ? attendanceRepository.findForUpdate(companyId, emp.getId(), candidateDate)
+            : attendanceRepository.findByCompanyIdAndEmployeeIdAndAttendanceDate(companyId, emp.getId(), candidateDate);
+        AttendanceEntity todayRec = current.orElse(null);
+
         if ("CHECK_IN".equals(punchType)) {
             return todayRec;
         }
         if (todayRec != null && !"NOT_CHECKED_IN".equals(todayRec.getCurrentPunchState())) {
             return todayRec;
         }
+
         // Check yesterday for active overnight shift
-        Optional<AttendanceEntity> yesterdayRec = attendanceRepository.findForUpdate(companyId, emp.getId(), today.minusDays(1));
+        Optional<AttendanceEntity> yesterdayRec = lock
+            ? attendanceRepository.findForUpdate(companyId, emp.getId(), localToday.minusDays(1))
+            : attendanceRepository.findByCompanyIdAndEmployeeIdAndAttendanceDate(companyId, emp.getId(), localToday.minusDays(1));
         if (yesterdayRec.isPresent() && ("CHECKED_IN".equals(yesterdayRec.get().getCurrentPunchState())
             || "ON_BREAK".equals(yesterdayRec.get().getCurrentPunchState()))) {
             return yesterdayRec.get();
         }
         return todayRec;
+    }
+
+    /**
+     * For overnight shifts (e.g. 22:00-06:00), a late CHECK_IN shortly after midnight
+     * belongs to the previous calendar shift date rather than starting a future-dated shift.
+     */
+    private LocalDate resolveEffectiveShiftDate(
+        UUID companyId, EmployeeEntity emp, LocalDate localToday, Instant captureTs, ZoneId zone
+    ) {
+        LocalDate prevDate = localToday.minusDays(1);
+        ShiftEntity prevShift = shiftGeofenceService.resolveEmployeeShift(companyId, emp, prevDate);
+        if (prevShift != null && isOvernightShift(prevShift)) {
+            LocalTime captureTime = captureTs.atZone(zone).toLocalTime();
+            if (!captureTime.isAfter(prevShift.getEndTime())) {
+                return prevDate;
+            }
+        }
+        return localToday;
+    }
+
+    private static boolean isOvernightShift(ShiftEntity shift) {
+        return shift.isOvernight() || !shift.getEndTime().isAfter(shift.getStartTime());
+    }
+
+    private AttendanceEntity createAttendanceRecord(
+        UUID companyId, EmployeeEntity emp, ShiftEntity shift, LocalDate attendanceDate, String initialStatus
+    ) {
+        AttendanceEntity attendance = new AttendanceEntity();
+        attendance.setCompanyId(companyId);
+        attendance.setEmployeeId(emp.getId());
+        attendance.setBranchId(emp.getBranchId());
+        attendance.setShiftId(shift != null ? shift.getId() : null);
+        attendance.setAttendanceDate(attendanceDate);
+        attendance.setStatus(initialStatus);
+        attendance.setCurrentPunchState("NOT_CHECKED_IN");
+        return attendanceRepository.save(attendance);
+    }
+
+    private AttendancePunchEntity buildPunchEntity(
+        UUID companyId,
+        UUID attendanceId,
+        EmployeeEntity emp,
+        UUID deviceId,
+        UUID geofenceId,
+        String punchType,
+        String idempotencyKey,
+        Instant serverTs,
+        Instant clientCapturedAt,
+        boolean offlineSync,
+        int offlineDelaySeconds,
+        String verificationMethod,
+        boolean faceVerified,
+        Double faceConfidence,
+        boolean livenessPassed,
+        Double livenessScore,
+        String faceProvider,
+        Double latitude,
+        Double longitude,
+        Double gpsAccuracyMeters,
+        Double distanceFromGeofenceMeters,
+        boolean geofencePassed,
+        boolean mockLocationDetected,
+        Map<String, Object> suspiciousFlags,
+        String snapshotMediaPath,
+        String approvalStatus
+    ) {
+        AttendancePunchEntity punch = new AttendancePunchEntity();
+        punch.setCompanyId(companyId);
+        punch.setAttendanceId(attendanceId);
+        punch.setEmployeeId(emp.getId());
+        punch.setBranchId(emp.getBranchId());
+        punch.setDeviceId(deviceId);
+        punch.setGeofenceId(geofenceId);
+        punch.setPunchType(punchType);
+        punch.setIdempotencyKey(idempotencyKey);
+        punch.setServerTimestamp(serverTs);
+        punch.setClientCapturedAt(clientCapturedAt);
+        punch.setOfflineSync(offlineSync);
+        punch.setOfflineDelaySeconds(offlineDelaySeconds);
+        punch.setVerificationMethod(verificationMethod);
+        punch.setFaceVerified(faceVerified);
+        if (faceConfidence != null) punch.setFaceConfidence(BigDecimal.valueOf(faceConfidence));
+        punch.setLivenessPassed(livenessPassed);
+        if (livenessScore != null) punch.setLivenessScore(BigDecimal.valueOf(livenessScore));
+        punch.setFaceProvider(faceProvider);
+        if (latitude != null) punch.setLatitude(BigDecimal.valueOf(latitude));
+        if (longitude != null) punch.setLongitude(BigDecimal.valueOf(longitude));
+        if (gpsAccuracyMeters != null) punch.setGpsAccuracyMeters(BigDecimal.valueOf(gpsAccuracyMeters));
+        if (distanceFromGeofenceMeters != null) {
+            punch.setDistanceFromGeofenceMeters(BigDecimal.valueOf(distanceFromGeofenceMeters));
+        }
+        punch.setGeofencePassed(geofencePassed);
+        punch.setMockLocationDetected(mockLocationDetected);
+        if (suspiciousFlags != null && !suspiciousFlags.isEmpty()) {
+            punch.setSuspiciousFlags(suspiciousFlags);
+        }
+        if (snapshotMediaPath != null) punch.setSnapshotMediaPath(snapshotMediaPath);
+        punch.setApprovalStatus(approvalStatus);
+        return punch;
+    }
+
+    private static String nextPunchState(String punchType) {
+        return switch (punchType) {
+            case "CHECK_IN", "BREAK_END" -> "CHECKED_IN";
+            case "BREAK_START" -> "ON_BREAK";
+            case "CHECK_OUT" -> "CHECKED_OUT";
+            default -> "NOT_CHECKED_IN";
+        };
     }
 
     private void validatePunchSequence(AttendanceEntity att, String punchType) {
@@ -850,7 +1053,7 @@ public class AttendanceService {
         }
     }
 
-    private void recalculateAttendance(AttendanceEntity att, ShiftEntity shift, ZoneId zone) {
+    private void recalculateAttendance(AttendanceEntity att, ShiftEntity shift, ZoneId zone, boolean preserveUnderReview) {
         List<AttendancePunchEntity> punches = punchRepository
             .findByCompanyIdAndAttendanceIdOrderByServerTimestampAsc(att.getCompanyId(), att.getId());
 
@@ -890,28 +1093,38 @@ public class AttendanceService {
         }
         att.setTotalWorkMinutes(workMinutes);
 
+        boolean preserveStatus = (preserveUnderReview && "UNDER_REVIEW".equals(att.getStatus()))
+            || "REJECTED".equals(att.getStatus());
+        applyShiftMetrics(att, shift, zone, preserveStatus);
+    }
+
+    private void applyShiftMetrics(AttendanceEntity att, ShiftEntity shift, ZoneId zone, boolean preserveStatus) {
         int lateMin = 0;
         int earlyMin = 0;
         int overtimeMin = 0;
-        String status = "PRESENT";
+        String derivedStatus = "PRESENT";
+
+        Instant firstIn = att.getFirstCheckInAt();
+        Instant lastOut = att.getLastCheckOutAt();
+        int workMinutes = att.getTotalWorkMinutes();
 
         if (shift != null && firstIn != null) {
             ZonedDateTime shiftStart = ZonedDateTime.of(att.getAttendanceDate(), shift.getStartTime(), zone);
-            ZonedDateTime shiftEnd = shift.isOvernight() || !shift.getEndTime().isAfter(shift.getStartTime())
+            ZonedDateTime shiftEnd = isOvernightShift(shift)
                 ? ZonedDateTime.of(att.getAttendanceDate().plusDays(1), shift.getEndTime(), zone)
                 : ZonedDateTime.of(att.getAttendanceDate(), shift.getEndTime(), zone);
 
             long delayAfterStart = Duration.between(shiftStart, firstIn.atZone(zone)).toMinutes();
             if (delayAfterStart > shift.getGracePeriodMinutes()) {
                 lateMin = (int) delayAfterStart;
-                status = "LATE";
+                derivedStatus = "LATE";
             }
             if (lastOut != null) {
                 long leftEarly = Duration.between(lastOut.atZone(zone), shiftEnd).toMinutes();
                 if (leftEarly > 0) earlyMin = (int) leftEarly;
 
                 if (workMinutes < shift.getHalfDayThresholdMinutes()) {
-                    status = "HALF_DAY";
+                    derivedStatus = "HALF_DAY";
                 } else if (shift.isOvertimeEnabled()
                     && workMinutes > shift.getFullDayThresholdMinutes() + shift.getOvertimeThresholdMinutes()) {
                     overtimeMin = workMinutes - shift.getFullDayThresholdMinutes();
@@ -922,25 +1135,30 @@ public class AttendanceService {
         att.setLateMinutes(lateMin);
         att.setEarlyDepartureMinutes(earlyMin);
         att.setOvertimeMinutes(overtimeMin);
-        if (!"UNDER_REVIEW".equals(att.getStatus()) && !"REJECTED".equals(att.getStatus())) {
-            att.setStatus(status);
+        if (!preserveStatus) {
+            att.setStatus(derivedStatus);
         }
     }
 
-    private UUID validateDeviceIfPresent(UUID companyId, UUID employeeId, String deviceIdentifier) {
+    private DeviceEntity validateDeviceReadOnly(UUID companyId, UUID employeeId, String deviceIdentifier) {
         if (deviceIdentifier == null || deviceIdentifier.isBlank()) {
             return null;
         }
         Optional<DeviceEntity> dev = deviceRepository.findByCompanyIdAndEmployeeIdAndDeviceIdentifier(
             companyId, employeeId, deviceIdentifier.trim()
         );
-        if (dev.isPresent()) {
-            if (dev.get().isRevoked()) {
-                throw new BusinessRuleException(HttpStatus.FORBIDDEN, "DEVICE_REVOKED", "This device has been revoked.");
-            }
-            dev.get().setLastSeenAt(Instant.now());
-            deviceRepository.save(dev.get());
-            return dev.get().getId();
+        if (dev.isPresent() && dev.get().isRevoked()) {
+            throw new BusinessRuleException(HttpStatus.FORBIDDEN, "DEVICE_REVOKED", "This device has been revoked.");
+        }
+        return dev.orElse(null);
+    }
+
+    private UUID touchDeviceIfPresent(UUID companyId, UUID employeeId, String deviceIdentifier, Instant seenAt) {
+        DeviceEntity dev = validateDeviceReadOnly(companyId, employeeId, deviceIdentifier);
+        if (dev != null) {
+            dev.setLastSeenAt(seenAt);
+            deviceRepository.save(dev);
+            return dev.getId();
         }
         return null;
     }
@@ -985,14 +1203,39 @@ public class AttendanceService {
         }
     }
 
+    private Map<UUID, EmployeeEntity> loadEmployeeMap(Collection<UUID> employeeIds) {
+        if (employeeIds == null || employeeIds.isEmpty()) {
+            return Map.of();
+        }
+        Set<UUID> uniqueIds = employeeIds.stream().filter(Objects::nonNull).collect(Collectors.toSet());
+        return employeeRepository.findAllById(uniqueIds).stream()
+            .filter(e -> e.getDeletedAt() == null)
+            .collect(Collectors.toMap(EmployeeEntity::getId, Function.identity(), (a, b) -> a));
+    }
+
     public AttendanceSummaryDto toSummaryDto(AttendanceEntity a) {
-        EmployeeEntity emp = employeeRepository.findByIdAndCompanyIdAndDeletedAtIsNull(a.getEmployeeId(), a.getCompanyId()).orElse(null);
-        String branchName = emp != null && emp.getBranchId() != null
-            ? branchRepository.findByIdAndCompanyIdAndDeletedAtIsNull(emp.getBranchId(), a.getCompanyId()).map(BranchEntity::getName).orElse(null)
-            : null;
-        String deptName = emp != null && emp.getDepartmentId() != null
-            ? departmentRepository.findByIdAndCompanyIdAndDeletedAtIsNull(emp.getDepartmentId(), a.getCompanyId()).map(DepartmentEntity::getName).orElse(null)
-            : null;
+        Map<UUID, EmployeeEntity> empMap = loadEmployeeMap(List.of(a.getEmployeeId()));
+        EmployeeEntity emp = empMap.get(a.getEmployeeId());
+        Map<UUID, String> branchNames = emp != null && emp.getBranchId() != null
+            ? branchRepository.findByIdAndCompanyIdAndDeletedAtIsNull(emp.getBranchId(), a.getCompanyId())
+                .map(b -> Map.of(b.getId(), b.getName())).orElse(Map.of())
+            : Map.of();
+        Map<UUID, String> deptNames = emp != null && emp.getDepartmentId() != null
+            ? departmentRepository.findByIdAndCompanyIdAndDeletedAtIsNull(emp.getDepartmentId(), a.getCompanyId())
+                .map(d -> Map.of(d.getId(), d.getName())).orElse(Map.of())
+            : Map.of();
+        return toSummaryDto(a, empMap, branchNames, deptNames);
+    }
+
+    private AttendanceSummaryDto toSummaryDto(
+        AttendanceEntity a,
+        Map<UUID, EmployeeEntity> empMap,
+        Map<UUID, String> branchNames,
+        Map<UUID, String> deptNames
+    ) {
+        EmployeeEntity emp = empMap.get(a.getEmployeeId());
+        String branchName = emp != null && emp.getBranchId() != null ? branchNames.get(emp.getBranchId()) : null;
+        String deptName = emp != null && emp.getDepartmentId() != null ? deptNames.get(emp.getDepartmentId()) : null;
 
         return new AttendanceSummaryDto(
             a.getId(), a.getEmployeeId(), emp != null ? emp.getEmployeeCode() : null,
@@ -1004,9 +1247,9 @@ public class AttendanceService {
         );
     }
 
-    private AttendancePunchDto toPunchDto(AttendancePunchEntity p) {
-        String empName = employeeRepository.findByIdAndCompanyIdAndDeletedAtIsNull(p.getEmployeeId(), p.getCompanyId())
-            .map(EmployeeEntity::getFullName).orElse("Unknown");
+    private AttendancePunchDto toPunchDto(AttendancePunchEntity p, Map<UUID, EmployeeEntity> empMap) {
+        EmployeeEntity emp = empMap.get(p.getEmployeeId());
+        String empName = emp != null ? emp.getFullName() : "Unknown";
         return new AttendancePunchDto(
             p.getId(), p.getEmployeeId(), empName, p.getPunchType(), p.getServerTimestamp(),
             p.getClientCapturedAt(), p.isOfflineSync(), p.getOfflineDelaySeconds(),
@@ -1018,7 +1261,11 @@ public class AttendanceService {
     }
 
     private AttendanceExceptionDto toExceptionDto(AttendanceExceptionEntity e) {
-        EmployeeEntity emp = employeeRepository.findByIdAndCompanyIdAndDeletedAtIsNull(e.getEmployeeId(), e.getCompanyId()).orElse(null);
+        return toExceptionDto(e, loadEmployeeMap(List.of(e.getEmployeeId())));
+    }
+
+    private AttendanceExceptionDto toExceptionDto(AttendanceExceptionEntity e, Map<UUID, EmployeeEntity> empMap) {
+        EmployeeEntity emp = empMap.get(e.getEmployeeId());
         return new AttendanceExceptionDto(
             e.getId(), e.getEmployeeId(), emp != null ? emp.getFullName() : "Unknown",
             emp != null ? emp.getEmployeeCode() : null, e.getAttendanceId(), e.getPunchId(),

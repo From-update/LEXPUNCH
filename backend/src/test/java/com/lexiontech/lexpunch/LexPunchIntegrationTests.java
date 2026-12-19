@@ -821,6 +821,145 @@ class LexPunchIntegrationTests {
                 .header("Authorization", "Bearer " + alphaAdminToken))
             .andExpect(status().isOk());
 
+        // 17e. AttendanceService fixes: offline sequence validation, exception approve/reject state transition, & correction recalculation
+        String liveEmpToken = loginAndGetToken("photo@alphatech.in", "ResetPass@2026!");
+
+        // Invalid offline sequence returns REJECTED cleanly without breaking batch
+        mockMvc.perform(post("/api/v1/attendance/offline-sync")
+                .header("Authorization", "Bearer " + liveEmpToken)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(Map.of("items", List.of(Map.of(
+                    "idempotencyKey", "off-invalid-seq-1",
+                    "punchType", "CHECK_OUT",
+                    "clientCapturedAt", Instant.now().minus(10, ChronoUnit.MINUTES).toString(),
+                    "latitude", 12.9716, "longitude", 77.5946, "gpsAccuracyMeters", 15.0
+                ))))))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data[0].syncStatus").value("REJECTED"));
+
+        // Outside-geofence exception check-in creates UNDER_REVIEW, then approval updates both punch & attendance status
+        mockMvc.perform(post("/api/v1/attendance/check-in")
+                .header("Authorization", "Bearer " + liveEmpToken)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(Map.of(
+                    "idempotencyKey", "live-exc-in-1",
+                    "framesB64", List.of("dGVzdA==", "dGVzdDI=", "dGVzdDM="),
+                    "latitude", 12.9766, "longitude", 77.5946, "gpsAccuracyMeters", 12.0,
+                    "exceptionReason", "Client site check-in"
+                ))))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.approvalStatus").value("UNDER_REVIEW"));
+
+        MvcResult excListRes = mockMvc.perform(get("/api/v1/attendance/exceptions?status=PENDING")
+                .header("Authorization", "Bearer " + alphaAdminToken))
+            .andExpect(status().isOk())
+            .andReturn();
+        String inExceptionId = null;
+        for (JsonNode item : objectMapper.readTree(excListRes.getResponse().getContentAsString()).path("data").path("items")) {
+            if (liveEmpId.equals(item.path("employeeId").asText())) {
+                inExceptionId = item.path("id").asText();
+                break;
+            }
+        }
+        assertNotNull(inExceptionId);
+
+        mockMvc.perform(patch("/api/v1/attendance/exceptions/" + inExceptionId + "/review")
+                .header("Authorization", "Bearer " + alphaAdminToken)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(Map.of("decision", "APPROVED", "remarks", "Verified client visit"))))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.status").value("APPROVED"));
+
+        MvcResult histAfterApprove = mockMvc.perform(get("/api/v1/attendance/history?employeeId=" + liveEmpId)
+                .header("Authorization", "Bearer " + alphaAdminToken))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.items[0].status", is(not("UNDER_REVIEW"))))
+            .andReturn();
+        String liveAttId = objectMapper.readTree(histAfterApprove.getResponse().getContentAsString())
+            .path("data").path("items").get(0).path("id").asText();
+
+        mockMvc.perform(get("/api/v1/attendance/punches?employeeId=" + liveEmpId)
+                .header("Authorization", "Bearer " + alphaAdminToken))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.items[0].approvalStatus").value("APPROVED"));
+
+        // Reject check-out exception -> marks punch REJECTED and reverts state back to CHECKED_IN
+        mockMvc.perform(post("/api/v1/attendance/check-out")
+                .header("Authorization", "Bearer " + liveEmpToken)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(Map.of(
+                    "idempotencyKey", "live-exc-out-1",
+                    "framesB64", List.of("dGVzdA==", "dGVzdDI=", "dGVzdDM="),
+                    "latitude", 12.9766, "longitude", 77.5946, "gpsAccuracyMeters", 12.0,
+                    "exceptionReason", "Late outside check-out"
+                ))))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.approvalStatus").value("UNDER_REVIEW"));
+
+        MvcResult excOutListRes = mockMvc.perform(get("/api/v1/attendance/exceptions?status=PENDING")
+                .header("Authorization", "Bearer " + alphaAdminToken))
+            .andExpect(status().isOk())
+            .andReturn();
+        String outExceptionId = null;
+        for (JsonNode item : objectMapper.readTree(excOutListRes.getResponse().getContentAsString()).path("data").path("items")) {
+            if (liveEmpId.equals(item.path("employeeId").asText())) {
+                outExceptionId = item.path("id").asText();
+                break;
+            }
+        }
+        assertNotNull(outExceptionId);
+
+        mockMvc.perform(patch("/api/v1/attendance/exceptions/" + outExceptionId + "/review")
+                .header("Authorization", "Bearer " + alphaAdminToken)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(Map.of("decision", "REJECTED", "remarks", "Unverified location"))))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.status").value("REJECTED"));
+
+        mockMvc.perform(get("/api/v1/attendance/history?employeeId=" + liveEmpId)
+                .header("Authorization", "Bearer " + alphaAdminToken))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.items[0].currentPunchState").value("CHECKED_IN"));
+
+        mockMvc.perform(get("/api/v1/attendance/punches?employeeId=" + liveEmpId)
+                .header("Authorization", "Bearer " + alphaAdminToken))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.items[0].approvalStatus").value("REJECTED"));
+
+        // Correction rejects out-of-order times and recalculates shift lateMinutes + workMinutes via company timezone
+        java.time.ZoneId ist = java.time.ZoneId.of("Asia/Kolkata");
+        LocalDate liveAttDate = LocalDate.parse(
+            objectMapper.readTree(histAfterApprove.getResponse().getContentAsString())
+                .path("data").path("items").get(0).path("attendanceDate").asText()
+        );
+        Instant badIn = liveAttDate.atTime(18, 0).atZone(ist).toInstant();
+        Instant badOut = liveAttDate.atTime(9, 0).atZone(ist).toInstant();
+        mockMvc.perform(post("/api/v1/attendance/" + liveAttId + "/correct")
+                .header("Authorization", "Bearer " + alphaAdminToken)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(Map.of(
+                    "firstCheckInAt", badIn.toString(),
+                    "lastCheckOutAt", badOut.toString(),
+                    "reason", "Invalid reversed timestamps test"
+                ))))
+            .andExpect(status().isUnprocessableEntity())
+            .andExpect(jsonPath("$.code").value("INVALID_TIME_RANGE"));
+
+        Instant goodIn = liveAttDate.atTime(9, 5).atZone(ist).toInstant();
+        Instant goodOut = liveAttDate.atTime(18, 5).atZone(ist).toInstant();
+        mockMvc.perform(post("/api/v1/attendance/" + liveAttId + "/correct")
+                .header("Authorization", "Bearer " + alphaAdminToken)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(Map.of(
+                    "firstCheckInAt", goodIn.toString(),
+                    "lastCheckOutAt", goodOut.toString(),
+                    "totalBreakMinutes", 60,
+                    "reason", "Regularized check-in/out"
+                ))))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.lateMinutes").value(0))
+            .andExpect(jsonPath("$.data.totalWorkMinutes").value(480));
+
         // 18. Subscription active employee limit enforced on Starter (max 25: 3 existing + 22 = 25)
         for (int idx = 4; idx <= 25; idx++) {
             mockMvc.perform(post("/api/v1/employees")
