@@ -69,4 +69,22 @@ public class CompanyController {
     public ApiResponse<CompanyDto> updateCompanyPageAccess(@PathVariable UUID id, @Valid @RequestBody PageAccessUpdateRequest request) {
         return ApiResponse.ok("Company page access updated", companyService.updatePageAccess(id, request));
     }
+
+    @PatchMapping("/{id}/admin-password")
+    @PreAuthorize("hasRole('SUPER_ADMIN')")
+    public ApiResponse<CompanyDto> updateCompanyAdminPassword(
+        @PathVariable UUID id,
+        @Valid @RequestBody CompanyAdminPasswordRequest request
+    ) {
+        return ApiResponse.ok("Company admin password updated", companyService.updateCompanyAdminPassword(id, request));
+    }
+
+    @PatchMapping("/{id}/employee-limit")
+    @PreAuthorize("hasRole('SUPER_ADMIN')")
+    public ApiResponse<CompanyDto> updateCompanyEmployeeLimit(
+        @PathVariable UUID id,
+        @Valid @RequestBody CompanyEmployeeLimitRequest request
+    ) {
+        return ApiResponse.ok("Company employee limit updated", companyService.updateCompanyEmployeeLimit(id, request));
+    }
 }

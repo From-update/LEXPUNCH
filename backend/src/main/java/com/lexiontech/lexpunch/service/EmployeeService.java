@@ -25,6 +25,7 @@ public class EmployeeService {
     );
 
     private final EmployeeRepository employeeRepository;
+    private final CompanyRepository companyRepository;
     private final UserRepository userRepository;
     private final RoleRepository roleRepository;
     private final UserRoleRepository userRoleRepository;
@@ -41,6 +42,7 @@ public class EmployeeService {
 
     public EmployeeService(
         EmployeeRepository employeeRepository,
+        CompanyRepository companyRepository,
         UserRepository userRepository,
         RoleRepository roleRepository,
         UserRoleRepository userRoleRepository,
@@ -56,6 +58,7 @@ public class EmployeeService {
         AuditService auditService
     ) {
         this.employeeRepository = employeeRepository;
+        this.companyRepository = companyRepository;
         this.userRepository = userRepository;
         this.roleRepository = roleRepository;
         this.userRoleRepository = userRoleRepository;
@@ -338,21 +341,24 @@ public class EmployeeService {
     }
 
     private void enforceSubscriptionEmployeeLimit(UUID companyId) {
+        CompanyEntity company = companyRepository.findByIdAndDeletedAtIsNull(companyId).orElse(null);
         Optional<SubscriptionEntity> subOpt = subscriptionRepository.findTopByCompanyIdOrderByCreatedAtDesc(companyId);
-        if (subOpt.isEmpty()) {
-            return;
-        }
-        SubscriptionEntity sub = subOpt.get();
-        if ("EXPIRED".equals(sub.getStatus()) || "CANCELLED".equals(sub.getStatus())) {
+        SubscriptionEntity sub = subOpt.orElse(null);
+        if (sub != null && ("EXPIRED".equals(sub.getStatus()) || "CANCELLED".equals(sub.getStatus()))) {
             throw new BusinessRuleException("SUBSCRIPTION_INACTIVE", "Company subscription is expired or cancelled. Please renew before adding employees.");
         }
-        SubscriptionPlanEntity plan = planRepository.findById(sub.getPlanId()).orElse(null);
-        if (plan != null && plan.getMaxEmployees() != null) {
+        SubscriptionPlanEntity plan = sub != null ? planRepository.findById(sub.getPlanId()).orElse(null) : null;
+        Integer effectiveLimit = (company != null && company.getMaxEmployeesOverride() != null)
+            ? company.getMaxEmployeesOverride()
+            : (plan != null ? plan.getMaxEmployees() : null);
+
+        if (effectiveLimit != null) {
             long currentActive = employeeRepository.countByCompanyIdAndStatusAndDeletedAtIsNull(companyId, "ACTIVE");
-            if (currentActive >= plan.getMaxEmployees()) {
+            if (currentActive >= effectiveLimit) {
+                String planLabel = plan != null ? plan.getName() : "configured";
                 throw new BusinessRuleException(
                     "SUBSCRIPTION_LIMIT_REACHED",
-                    "Active employee limit (" + plan.getMaxEmployees() + ") reached for plan " + plan.getName() + ". Upgrade your subscription."
+                    "Active employee limit (" + effectiveLimit + ") reached for plan " + planLabel + ". Upgrade your subscription or adjust the company employee limit."
                 );
             }
         }

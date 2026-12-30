@@ -34,6 +34,31 @@ export function resolveApiBaseUrl(): string {
 
 export const API_BASE_URL: string = resolveApiBaseUrl();
 
+let runtimeApiBaseUrl: string | null = null;
+
+/** Normalizes a user-provided server origin or /api/v1 URL. */
+export function normalizeApiBaseUrl(raw: string): string {
+  const cleaned = raw.trim().replace(/\/+$/, '');
+  if (!/^https?:\/\/[^/\s]+/i.test(cleaned)) {
+    throw new Error('Server URL must start with http:// or https://');
+  }
+  return cleaned.endsWith('/api/v1') ? cleaned : `${cleaned}/api/v1`;
+}
+
+/** Sets or clears a runtime server override loaded from local storage. */
+export function setRuntimeApiBaseUrl(url: string | null): void {
+  if (!url || !url.trim()) {
+    runtimeApiBaseUrl = null;
+    return;
+  }
+  runtimeApiBaseUrl = normalizeApiBaseUrl(url);
+}
+
+/** Returns the active backend API URL (runtime override or resolved default). */
+export function getApiBaseUrl(): string {
+  return runtimeApiBaseUrl || API_BASE_URL;
+}
+
 export const secureTokens = {
   async getAccess() {
     return SecureStore.getItemAsync(ACCESS_KEY);
@@ -57,6 +82,7 @@ export const mobileApi = axios.create({
 });
 
 mobileApi.interceptors.request.use(async (config) => {
+  config.baseURL = getApiBaseUrl();
   const token = await secureTokens.getAccess();
   if (token) {
     config.headers.Authorization = `Bearer ${token}`;
@@ -79,7 +105,7 @@ mobileApi.interceptors.response.use(
       }
       if (!refreshing) {
         refreshing = axios
-          .post(`${API_BASE_URL}/auth/refresh`, { refreshToken: rt })
+          .post(`${getApiBaseUrl()}/auth/refresh`, { refreshToken: rt })
           .then(async (res) => {
             const { accessToken, refreshToken } = res.data.data;
             await secureTokens.setTokens(accessToken, refreshToken);

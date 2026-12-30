@@ -35,6 +35,7 @@ CREATE TABLE companies (
     esi_employee_rate NUMERIC(5,2) NOT NULL DEFAULT 0.75,
     esi_employer_rate NUMERIC(5,2) NOT NULL DEFAULT 3.25,
     basic_salary_pct NUMERIC(5,2) NOT NULL DEFAULT 50.00,
+    max_employees_override INTEGER,
     logo_url VARCHAR(500),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),

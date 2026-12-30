@@ -1,5 +1,11 @@
 import Constants from 'expo-constants';
-import { mapPunchErrorMessage, resolveApiBaseUrl } from '../services/api';
+import {
+  getApiBaseUrl,
+  mapPunchErrorMessage,
+  normalizeApiBaseUrl,
+  resolveApiBaseUrl,
+  setRuntimeApiBaseUrl,
+} from '../services/api';
 
 describe('Mobile error mapping & API URL resolution', () => {
   it('maps generic errors safely', () => {
@@ -20,5 +26,12 @@ describe('Mobile error mapping & API URL resolution', () => {
       Constants.expoConfig.extra = origExtra;
       Constants.expoConfig.hostUri = origHost;
     }
+  });
+
+  it('normalizes and overrides runtime API URL cleanly', () => {
+    expect(normalizeApiBaseUrl('http://192.168.0.106:8081/')).toBe('http://192.168.0.106:8081/api/v1');
+    setRuntimeApiBaseUrl('https://api.lexpunch.example.com');
+    expect(getApiBaseUrl()).toBe('https://api.lexpunch.example.com/api/v1');
+    setRuntimeApiBaseUrl(null);
   });
 });

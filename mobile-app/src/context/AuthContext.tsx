@@ -2,7 +2,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import NetInfo from '@react-native-community/netinfo';
 import * as Crypto from 'expo-crypto';
 import React, { createContext, useContext, useEffect, useState } from 'react';
-import { mobileApi, secureTokens } from '../services/api';
+import { getApiBaseUrl, mobileApi, normalizeApiBaseUrl, secureTokens, setRuntimeApiBaseUrl } from '../services/api';
 import { registerDeviceForPushAsync } from '../services/notifications';
 import { syncPendingOfflinePunches } from '../services/offlineQueue';
 import { AppTheme, darkTheme, lightTheme } from '../theme';
@@ -14,6 +14,8 @@ interface AuthContextValue {
   onboarded: boolean;
   completeOnboarding: () => Promise<void>;
   deviceId: string;
+  apiBaseUrl: string;
+  updateApiBaseUrl: (url: string | null) => Promise<string>;
   theme: AppTheme;
   toggleTheme: () => Promise<void>;
   login: (email: string, password: string) => Promise<void>;
@@ -28,6 +30,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState(true);
   const [onboarded, setOnboarded] = useState(false);
   const [deviceId, setDeviceId] = useState('lexpunch-device');
+  const [apiBaseUrl, setApiBaseUrl] = useState(getApiBaseUrl());
   const [isDark, setIsDark] = useState(false);
 
   const refreshProfile = async () => {
@@ -48,11 +51,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     const boot = async () => {
       try {
-        const [ob, themePref, storedDevId] = await Promise.all([
+        const [ob, themePref, storedDevId, storedApiUrl] = await Promise.all([
           AsyncStorage.getItem('lexpunch_onboarded'),
           AsyncStorage.getItem('lexpunch_theme'),
           AsyncStorage.getItem('lexpunch_device_id'),
+          AsyncStorage.getItem('lexpunch_api_base_url'),
         ]);
+        if (storedApiUrl) {
+          try {
+            setRuntimeApiBaseUrl(storedApiUrl);
+            setApiBaseUrl(getApiBaseUrl());
+          } catch {
+            await AsyncStorage.removeItem('lexpunch_api_base_url');
+          }
+        }
         setOnboarded(ob === '1');
         setIsDark(themePref === 'dark');
         let devId = storedDevId;
@@ -116,6 +128,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     await AsyncStorage.setItem('lexpunch_theme', next ? 'dark' : 'light');
   };
 
+  const updateApiBaseUrl = async (url: string | null): Promise<string> => {
+    if (!url || !url.trim()) {
+      await AsyncStorage.removeItem('lexpunch_api_base_url');
+      setRuntimeApiBaseUrl(null);
+    } else {
+      const normalized = normalizeApiBaseUrl(url);
+      await AsyncStorage.setItem('lexpunch_api_base_url', normalized);
+      setRuntimeApiBaseUrl(normalized);
+    }
+    const resolved = getApiBaseUrl();
+    setApiBaseUrl(resolved);
+    return resolved;
+  };
+
   return (
     <AuthContext.Provider
       value={{
@@ -124,6 +150,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         onboarded,
         completeOnboarding,
         deviceId,
+        apiBaseUrl,
+        updateApiBaseUrl,
         theme: isDark ? darkTheme : lightTheme,
         toggleTheme,
         login,

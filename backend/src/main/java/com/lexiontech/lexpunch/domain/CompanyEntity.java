@@ -111,6 +111,9 @@ public class CompanyEntity {
     @Column(name = "basic_salary_pct", nullable = false, precision = 5, scale = 2)
     private BigDecimal basicSalaryPct = new BigDecimal("50.00");
 
+    @Column(name = "max_employees_override")
+    private Integer maxEmployeesOverride;
+
     @Column(name = "logo_url", length = 500)
     private String logoUrl;
 
@@ -178,6 +181,8 @@ public class CompanyEntity {
     public void setEsiEmployerRate(BigDecimal esiEmployerRate) { this.esiEmployerRate = esiEmployerRate; }
     public BigDecimal getBasicSalaryPct() { return basicSalaryPct; }
     public void setBasicSalaryPct(BigDecimal basicSalaryPct) { this.basicSalaryPct = basicSalaryPct; }
+    public Integer getMaxEmployeesOverride() { return maxEmployeesOverride; }
+    public void setMaxEmployeesOverride(Integer maxEmployeesOverride) { this.maxEmployeesOverride = maxEmployeesOverride; }
     public String getLogoUrl() { return logoUrl; }
     public void setLogoUrl(String logoUrl) { this.logoUrl = logoUrl; }
     public Instant getCreatedAt() { return createdAt; }

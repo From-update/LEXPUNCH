@@ -62,6 +62,11 @@ export interface Company {
   esiEmployeeRate: number;
   esiEmployerRate: number;
   basicSalaryPct: number;
+  adminEmail?: string | null;
+  adminFullName?: string | null;
+  maxEmployeesLimit?: number | null;
+  maxEmployeesOverride?: number | null;
+  subscriptionPlanName?: string | null;
   activeEmployees: number;
   createdAt: string;
 }

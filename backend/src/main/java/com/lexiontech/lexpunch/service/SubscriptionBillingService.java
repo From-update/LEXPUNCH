@@ -254,13 +254,20 @@ public class SubscriptionBillingService {
     }
 
     private PlanDto toPlanDto(SubscriptionPlanEntity p) {
+        return toPlanDto(p, p.getMaxEmployees());
+    }
+
+    private PlanDto toPlanDto(SubscriptionPlanEntity p, Integer effectiveMaxEmployees) {
         return new PlanDto(p.getId(), p.getCode(), p.getName(), p.getDescription(),
-            p.getMonthlyPriceInr(), p.getPerActiveEmployeeInr(), p.getMaxEmployees(), p.getFeatures(), p.isCustom());
+            p.getMonthlyPriceInr(), p.getPerActiveEmployeeInr(), effectiveMaxEmployees, p.getFeatures(), p.isCustom());
     }
 
     private SubscriptionDto toSubscriptionDto(SubscriptionEntity sub, SubscriptionPlanEntity plan, int activeCount, String pendingOrderId) {
+        Integer effectiveMax = companyRepository.findByIdAndDeletedAtIsNull(sub.getCompanyId())
+            .map(CompanyEntity::getMaxEmployeesOverride)
+            .orElse(plan.getMaxEmployees());
         return new SubscriptionDto(
-            sub.getId(), sub.getCompanyId(), toPlanDto(plan), sub.getStatus(), sub.getBillingCycle(),
+            sub.getId(), sub.getCompanyId(), toPlanDto(plan, effectiveMax), sub.getStatus(), sub.getBillingCycle(),
             activeCount, sub.getQuotedAmountInr(), sub.getCurrentPeriodStart(), sub.getCurrentPeriodEnd(),
             sub.getProvider(), sub.isAutoRenew(), pendingOrderId, appProperties.razorpay().keyId()
         );

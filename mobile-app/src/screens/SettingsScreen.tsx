@@ -1,7 +1,7 @@
 import React from 'react';
 import { Alert, ScrollView, StyleSheet, Switch, Text, TouchableOpacity, View } from 'react-native';
+import { ServerUrlEditor } from '../components/ServerUrlEditor';
 import { useAuth } from '../context/AuthContext';
-import { API_BASE_URL } from '../services/api';
 import { syncPendingOfflinePunches } from '../services/offlineQueue';
 import { BRAND } from '../theme';
 
@@ -32,7 +32,7 @@ export function SettingsScreen() {
       <View style={[styles.card, { backgroundColor: theme.card, borderColor: theme.border }]}>
         <Text style={{ color: theme.text, fontWeight: '700', fontSize: 15 }}>Device & Offline Queue</Text>
         <Text style={{ color: theme.muted, fontSize: 12, marginTop: 4 }}>Device ID: {deviceId}</Text>
-        <Text style={{ color: theme.muted, fontSize: 12, marginTop: 2 }}>API Endpoint: {API_BASE_URL}</Text>
+        <ServerUrlEditor />
         <TouchableOpacity style={styles.outlineBtn} onPress={() => void handleSync()}>
           <Text style={{ color: BRAND.primary, fontWeight: '700' }}>Force Sync Offline Punches</Text>
         </TouchableOpacity>

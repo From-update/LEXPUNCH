@@ -48,6 +48,15 @@ public final class OrganizationDtos {
 
     public record CompanyStatusRequest(@NotBlank String status) {}
 
+    public record CompanyAdminPasswordRequest(
+        @NotBlank @Size(min = 8, max = 128) String newPassword,
+        @Email String adminEmail
+    ) {}
+
+    public record CompanyEmployeeLimitRequest(
+        @Min(1) @Max(100000) Integer maxEmployees
+    ) {}
+
     public record PageAccessUpdateRequest(
         @NotEmpty List<String> enabledPages
     ) {}
@@ -85,6 +94,11 @@ public final class OrganizationDtos {
         BigDecimal esiEmployeeRate,
         BigDecimal esiEmployerRate,
         BigDecimal basicSalaryPct,
+        String adminEmail,
+        String adminFullName,
+        Integer maxEmployeesLimit,
+        Integer maxEmployeesOverride,
+        String subscriptionPlanName,
         long activeEmployees,
         Instant createdAt
     ) {}

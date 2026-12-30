@@ -33,6 +33,7 @@ public class CompanyService {
     private final SubscriptionPlanRepository planRepository;
     private final SubscriptionRepository subscriptionRepository;
     private final PasswordEncoder passwordEncoder;
+    private final RefreshTokenRepository refreshTokenRepository;
     private final TenantGuard tenantGuard;
     private final AuditService auditService;
 
@@ -48,6 +49,7 @@ public class CompanyService {
         SubscriptionPlanRepository planRepository,
         SubscriptionRepository subscriptionRepository,
         PasswordEncoder passwordEncoder,
+        RefreshTokenRepository refreshTokenRepository,
         TenantGuard tenantGuard,
         AuditService auditService
     ) {
@@ -62,6 +64,7 @@ public class CompanyService {
         this.planRepository = planRepository;
         this.subscriptionRepository = subscriptionRepository;
         this.passwordEncoder = passwordEncoder;
+        this.refreshTokenRepository = refreshTokenRepository;
         this.tenantGuard = tenantGuard;
         this.auditService = auditService;
     }
@@ -225,6 +228,80 @@ public class CompanyService {
         return toDto(c);
     }
 
+    /**
+     * Resets the password of the company's primary (or specified) COMPANY_ADMIN user,
+     * unlocks any failed-login lockout, and revokes active refresh tokens.
+     */
+    @Transactional
+    public CompanyDto updateCompanyAdminPassword(UUID companyId, CompanyAdminPasswordRequest req) {
+        CompanyEntity c = companyRepository.findByIdAndDeletedAtIsNull(companyId)
+            .orElseThrow(() -> new ResourceNotFoundException("Company not found."));
+
+        List<UserEntity> admins = userRepository.findCompanyAdminsByCompanyId(companyId);
+        if (admins.isEmpty()) {
+            throw new ResourceNotFoundException("No active Company Admin account found for this company.");
+        }
+
+        UserEntity targetAdmin = admins.get(0);
+        if (req.adminEmail() != null && !req.adminEmail().isBlank()) {
+            String requestedEmail = req.adminEmail().trim().toLowerCase();
+            targetAdmin = admins.stream()
+                .filter(a -> requestedEmail.equalsIgnoreCase(a.getEmail()))
+                .findFirst()
+                .orElseThrow(() -> new ResourceNotFoundException("Company Admin account not found: " + requestedEmail));
+        }
+
+        targetAdmin.setPasswordHash(passwordEncoder.encode(req.newPassword()));
+        targetAdmin.setFailedLoginAttempts(0);
+        targetAdmin.setLockedUntil(null);
+        if ("LOCKED".equals(targetAdmin.getStatus())) {
+            targetAdmin.setStatus("ACTIVE");
+        }
+        userRepository.save(targetAdmin);
+
+        Instant now = Instant.now();
+        for (RefreshTokenEntity rt : refreshTokenRepository.findByUserIdAndRevokedAtIsNull(targetAdmin.getId())) {
+            rt.setRevokedAt(now);
+            refreshTokenRepository.save(rt);
+        }
+
+        auditService.record(
+            c.getId(),
+            "COMPANY_ADMIN_PASSWORD_CHANGED",
+            "USER",
+            targetAdmin.getId(),
+            null,
+            Map.of("adminEmail", targetAdmin.getEmail()),
+            "Super Admin altered company admin password"
+        );
+        return toDto(c);
+    }
+
+    /**
+     * Sets or clears a Super Admin override on the company's maximum active employee seat limit.
+     */
+    @Transactional
+    public CompanyDto updateCompanyEmployeeLimit(UUID companyId, CompanyEmployeeLimitRequest req) {
+        CompanyEntity c = companyRepository.findByIdAndDeletedAtIsNull(companyId)
+            .orElseThrow(() -> new ResourceNotFoundException("Company not found."));
+
+        Integer previous = c.getMaxEmployeesOverride();
+        Integer next = req.maxEmployees();
+        c.setMaxEmployeesOverride(next);
+        c = companyRepository.save(c);
+
+        auditService.record(
+            c.getId(),
+            "COMPANY_EMPLOYEE_LIMIT_UPDATED",
+            "COMPANY",
+            c.getId(),
+            Map.of("maxEmployeesOverride", previous != null ? previous.toString() : "PLAN_DEFAULT"),
+            Map.of("maxEmployeesOverride", next != null ? next.toString() : "PLAN_DEFAULT"),
+            "Super Admin updated company employee seat limit"
+        );
+        return toDto(c);
+    }
+
     public List<PageCatalogItem> getPagesCatalog() {
         return List.of(
             new PageCatalogItem("overview", "Overview", "Executive attendance KPIs, live headcount & trends"),
@@ -306,6 +383,12 @@ public class CompanyService {
 
     public CompanyDto toDto(CompanyEntity c) {
         long activeCount = employeeRepository.countByCompanyIdAndStatusAndDeletedAtIsNull(c.getId(), "ACTIVE");
+        UserEntity primaryAdmin = userRepository.findCompanyAdminsByCompanyId(c.getId()).stream().findFirst().orElse(null);
+        SubscriptionPlanEntity plan = subscriptionRepository.findTopByCompanyIdOrderByCreatedAtDesc(c.getId())
+            .flatMap(sub -> planRepository.findById(sub.getPlanId()))
+            .orElse(null);
+        Integer planLimit = plan != null ? plan.getMaxEmployees() : null;
+        Integer effectiveLimit = c.getMaxEmployeesOverride() != null ? c.getMaxEmployeesOverride() : planLimit;
         return new CompanyDto(
             c.getId(), c.getName(), c.getSlug(), c.getLegalName(), c.getIndustry(),
             c.getEmail(), c.getPhone(), c.getWebsite(), c.getAddress(), c.getTimezone(),
@@ -320,6 +403,11 @@ public class CompanyService {
             c.getEsiEmployeeRate(),
             c.getEsiEmployerRate(),
             c.getBasicSalaryPct(),
+            primaryAdmin != null ? primaryAdmin.getEmail() : null,
+            primaryAdmin != null ? primaryAdmin.getFullName() : null,
+            effectiveLimit,
+            c.getMaxEmployeesOverride(),
+            plan != null ? plan.getName() : null,
             activeCount, c.getCreatedAt()
         );
     }

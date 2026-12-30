@@ -982,5 +982,89 @@ class LexPunchIntegrationTests {
                 ))))
             .andExpect(status().isUnprocessableEntity())
             .andExpect(jsonPath("$.code").value("SUBSCRIPTION_LIMIT_REACHED"));
+
+        // 19. Fallback admin dashboard ports (e.g. localhost:5174) are allowed cleanly by CORS origin patterns
+        mockMvc.perform(post("/api/v1/auth/login")
+                .header("Origin", "http://localhost:5174")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(Map.of(
+                    "email", "superadmin@lexpunch.in",
+                    "password", "SuperAdmin@2026!"
+                ))))
+            .andExpect(status().isOk())
+            .andExpect(header().string("Access-Control-Allow-Origin", "http://localhost:5174"));
+
+        // 20. SUPER_ADMIN can edit company and reset a tenant's company admin password; non-super-admins are forbidden
+        mockMvc.perform(patch("/api/v1/companies/" + companyBId + "/admin-password")
+                .header("Authorization", "Bearer " + alphaAdminToken)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(Map.of("newPassword", "HackedPass@2026!"))))
+            .andExpect(status().isForbidden());
+
+        mockMvc.perform(patch("/api/v1/companies/" + companyBId + "/admin-password")
+                .header("Authorization", "Bearer " + superToken)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(Map.of("newPassword", "short"))))
+            .andExpect(status().isBadRequest())
+            .andExpect(jsonPath("$.code").value("VALIDATION_ERROR"));
+
+        mockMvc.perform(patch("/api/v1/companies/" + companyBId + "/admin-password")
+                .header("Authorization", "Bearer " + superToken)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(Map.of("newPassword", "BetaUpdated@2026!"))))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.adminEmail").value("admin@betacorp.in"));
+
+        mockMvc.perform(post("/api/v1/auth/login")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(Map.of("email", "admin@betacorp.in", "password", "Beta@2026!"))))
+            .andExpect(status().isUnauthorized());
+
+        mockMvc.perform(post("/api/v1/auth/login")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(Map.of("email", "admin@betacorp.in", "password", "BetaUpdated@2026!"))))
+            .andExpect(status().isOk());
+
+        // 21. SUPER_ADMIN can adjust company employee seat limit (custom override) and enforce it cleanly
+        mockMvc.perform(patch("/api/v1/companies/" + companyAId + "/employee-limit")
+                .header("Authorization", "Bearer " + alphaAdminToken)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(Map.of("maxEmployees", 100))))
+            .andExpect(status().isForbidden());
+
+        mockMvc.perform(patch("/api/v1/companies/" + companyAId + "/employee-limit")
+                .header("Authorization", "Bearer " + superToken)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(Map.of("maxEmployees", 26))))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.maxEmployeesOverride").value(26))
+            .andExpect(jsonPath("$.data.maxEmployeesLimit").value(26));
+
+        mockMvc.perform(post("/api/v1/employees")
+                .header("Authorization", "Bearer " + alphaAdminToken)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(Map.of(
+                    "employeeCode", "ALP-26",
+                    "firstName", "Emp26", "lastName", "Extra",
+                    "workEmail", "emp26@alphatech.in",
+                    "initialPassword", "Worker@2026!",
+                    "joiningDate", LocalDate.now().toString(),
+                    "branchId", branchId, "roleName", "EMPLOYEE"
+                ))))
+            .andExpect(status().isOk());
+
+        mockMvc.perform(post("/api/v1/employees")
+                .header("Authorization", "Bearer " + alphaAdminToken)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(Map.of(
+                    "employeeCode", "ALP-27",
+                    "firstName", "Emp27", "lastName", "OverCustom",
+                    "workEmail", "emp27@alphatech.in",
+                    "initialPassword", "Worker@2026!",
+                    "joiningDate", LocalDate.now().toString(),
+                    "branchId", branchId, "roleName", "EMPLOYEE"
+                ))))
+            .andExpect(status().isUnprocessableEntity())
+            .andExpect(jsonPath("$.code").value("SUBSCRIPTION_LIMIT_REACHED"));
     }
 }

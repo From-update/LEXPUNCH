@@ -36,7 +36,7 @@ spring:
 
 lexpunch:
   cors:
-    allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:5173,http://localhost:3000}
+    allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost,http://localhost:*,http://127.0.0.1:*,http://localhost:3000}
   jwt:
     secret: ${JWT_SECRET:dev-only-change-in-production-lexpunch-256-bit-signing-secret-key-2026}
     access-expiry-seconds: ${JWT_ACCESS_EXPIRY_SECONDS:900}

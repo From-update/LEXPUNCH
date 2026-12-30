@@ -6,6 +6,9 @@ build/
 .expo-shared/
 android/
 ios/
+*.apk
+*.aab
+*.keystore
 target/
 *.jar
 !backend/.mvn/wrapper/maven-wrapper.jar

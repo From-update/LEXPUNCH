@@ -11,6 +11,7 @@ import {
 } from 'react-native';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { BrandHeader } from '../components/BrandHeader';
+import { ServerUrlEditor } from '../components/ServerUrlEditor';
 import { useAuth } from '../context/AuthContext';
 import { mapPunchErrorMessage } from '../services/api';
 import { BRAND } from '../theme';
@@ -93,6 +94,8 @@ export function LoginScreen({ navigation }: Props) {
         <TouchableOpacity style={styles.forgot} onPress={() => navigation.navigate('ForgotPassword')}>
           <Text style={{ color: BRAND.primary, fontWeight: '600', fontSize: 13 }}>Forgot Password?</Text>
         </TouchableOpacity>
+
+        <ServerUrlEditor compact />
       </View>
     </KeyboardAvoidingView>
   );

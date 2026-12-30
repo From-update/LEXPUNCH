@@ -29,4 +29,15 @@ public interface UserRepository extends JpaRepository<UserEntity, UUID> {
         WHERE ur.user_id = :userId
         """, nativeQuery = true)
     List<String> findPermissionCodesByUserId(@Param("userId") UUID userId);
+
+    @Query(value = """
+        SELECT u.* FROM users u
+        JOIN user_roles ur ON ur.user_id = u.id
+        JOIN roles r ON r.id = ur.role_id
+        WHERE u.company_id = :companyId
+          AND u.deleted_at IS NULL
+          AND r.name = 'COMPANY_ADMIN'
+        ORDER BY u.created_at ASC
+        """, nativeQuery = true)
+    List<UserEntity> findCompanyAdminsByCompanyId(@Param("companyId") UUID companyId);
 }
